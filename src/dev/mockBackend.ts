@@ -1,0 +1,553 @@
+// DEV ONLY: in-memory fake of the Rust backend so the UI can be exercised in a plain browser.
+// Installed from main.tsx only when `import.meta.env.DEV` and NOT running inside Tauri.
+//
+// Handy test hosts (quick connect or session host):
+//   *auth*     → password prompt (any password except "wrong")
+//   *new*      → unknown host-key prompt       *changed* → CHANGED host-key warning
+//   *fail*     → connection error
+// In the fake shell try: help, ls, colors, utf8, url, seq 200, exit, drop
+import { emit } from "@tauri-apps/api/event";
+import { mockIPC } from "@tauri-apps/api/mocks";
+import type { ActiveForward, FileEntry, Folder, KeyInfo, SessionProfile, TransferProgress } from "../api";
+
+type Args = Record<string, unknown>;
+interface Chan<T> {
+  onmessage: (m: T) => void;
+}
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const enc = new TextEncoder();
+
+// ── store ──
+const folders: Folder[] = [
+  { id: "f-prod", name: "Production", parentId: null },
+  { id: "f-web", name: "Web tier", parentId: "f-prod" },
+  { id: "f-lab", name: "Home lab", parentId: null },
+];
+const base = (p: Partial<SessionProfile>): SessionProfile => ({
+  id: crypto.randomUUID(),
+  name: "",
+  folderId: null,
+  host: "",
+  port: 22,
+  username: "root",
+  auth: "password",
+  forwards: [],
+  savePassword: false,
+  term: {},
+  ...p,
+});
+const sessions: SessionProfile[] = [
+  base({ name: "web-01", host: "10.0.1.11", folderId: "f-web", username: "deploy", auth: "key", keyPath: "C:\\Users\\demo\\.ssh\\id_ed25519", colorTag: "#e5534b", startupCommand: "uptime" }),
+  base({ name: "web-02", host: "10.0.1.12", folderId: "f-web", username: "deploy", auth: "key", keyPath: "C:\\Users\\demo\\.ssh\\id_ed25519", colorTag: "#e5534b" }),
+  base({ name: "db-primary", host: "db.auth.example", folderId: "f-prod", colorTag: "#f0883e", forwards: [{ id: "fw1", kind: "local", bindHost: "127.0.0.1", bindPort: 15432, destHost: "127.0.0.1", destPort: 5432, autoStart: true }] }),
+  base({ name: "raspberry", host: "pi.new.lan", folderId: "f-lab", username: "pi", colorTag: "#57ab5a" }),
+  base({ name: "nas (key changed!)", host: "nas.changed.lan", folderId: "f-lab", username: "admin", auth: "agent" }),
+  base({ name: "broken box", host: "fail.example", username: "root" }),
+];
+
+// ── connections / terminals ──
+const conns = new Map<string, { label: string; sessionId: string | null; profile: SessionProfile; terms: Set<string> }>();
+const hostKeyWaiters = new Map<string, (ok: boolean) => void>();
+interface Shell {
+  connId: string;
+  ch: Chan<ArrayBuffer>;
+  line: string;
+  cols: number;
+  rows: number;
+  user: string;
+  host: string;
+}
+const shells = new Map<string, Shell>();
+
+function out(sh: Shell, s: string) {
+  const b = enc.encode(s);
+  sh.ch.onmessage(b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength) as ArrayBuffer);
+}
+const prompt = (sh: Shell) => `\x1b[1;32m${sh.user}@${sh.host}\x1b[0m:\x1b[1;34m~\x1b[0m$ `;
+
+function runCommand(termId: string, sh: Shell, cmd: string) {
+  const [name, ...rest] = cmd.trim().split(/\s+/);
+  const w = (s: string) => out(sh, s);
+  switch (name) {
+    case "":
+      break;
+    case "help":
+      w("fake shell commands: help ls pwd whoami date echo clear colors utf8 url seq N size exit drop\r\n");
+      break;
+    case "ls":
+      w("\x1b[1;34mprojects\x1b[0m  \x1b[1;34mlogs\x1b[0m  \x1b[1;32mdeploy.sh\x1b[0m  notes.md  backup.tar.gz\r\n");
+      break;
+    case "pwd":
+      w(`/home/${sh.user}\r\n`);
+      break;
+    case "whoami":
+      w(`${sh.user}\r\n`);
+      break;
+    case "date":
+      w(new Date().toString() + "\r\n");
+      break;
+    case "echo":
+      w(rest.join(" ") + "\r\n");
+      break;
+    case "clear":
+      w("\x1b[2J\x1b[H");
+      break;
+    case "size":
+      w(`${sh.cols}x${sh.rows}\r\n`);
+      break;
+    case "colors":
+      for (let i = 0; i < 8; i++) w(`\x1b[4${i}m  \x1b[0m`);
+      w("\r\n");
+      for (let i = 0; i < 8; i++) w(`\x1b[10${i}m  \x1b[0m`);
+      w("\r\n\x1b[31mred \x1b[32mgreen \x1b[33myellow \x1b[34mblue \x1b[35mmagenta \x1b[36mcyan\x1b[0m \x1b[1mbold\x1b[0m \x1b[4munderline\x1b[0m\r\n");
+      break;
+    case "utf8":
+      w("héllo wörld — ✓ ✗ → ★ │ 日本語テキスト │ Ελληνικά │ 🚀🐧\r\n");
+      break;
+    case "url":
+      w("Docs: https://tauri.app and https://xtermjs.org\r\n");
+      break;
+    case "seq": {
+      const n = Math.min(5000, Number(rest[0]) || 50);
+      let s = "";
+      for (let i = 1; i <= n; i++) s += `${i}\r\n`;
+      w(s);
+      break;
+    }
+    case "exit":
+      w("logout\r\n");
+      setTimeout(() => {
+        shells.delete(termId);
+        void emit("term-exit", { termId, exitStatus: 0 });
+      }, 100);
+      return;
+    case "drop":
+      setTimeout(() => dropConn(sh.connId, "connection lost: keepalive timeout"), 100);
+      return;
+    default:
+      w(`${name}: command not found\r\n`);
+  }
+  w(prompt(sh));
+}
+
+function dropConn(connId: string, reason: string) {
+  const c = conns.get(connId);
+  if (!c) return;
+  for (const t of c.terms) shells.delete(t);
+  conns.delete(connId);
+  void emit("conn-closed", { connId, reason });
+}
+
+// ── file systems ──
+type FsTree = Map<string, FileEntry[]>;
+const now = Math.floor(Date.now() / 1000);
+const fe = (dir: string, name: string, isDir: boolean, size = 0, sep = "/", perms?: string): FileEntry => ({
+  name,
+  path: dir.endsWith(sep) ? dir + name : dir + sep + name,
+  isDir,
+  isSymlink: false,
+  size,
+  mtime: now - Math.floor(Math.random() * 3e6),
+  permissions: perms ?? (isDir ? "drwxr-xr-x" : "-rw-r--r--"),
+});
+const remoteFs: FsTree = new Map();
+const R = (dir: string, items: [string, boolean, number?, string?][]) => remoteFs.set(dir, items.map(([n, d, s, p]) => fe(dir, n, d, s ?? 0, "/", p)));
+R("/", [["home", true], ["etc", true], ["var", true], ["tmp", true, 0, "drwxrwxrwt"]]);
+R("/home", [["demo", true]]);
+R("/home/demo", [["projects", true], ["logs", true], [".ssh", true, 0, "drwx------"], ["deploy.sh", false, 2048, "-rwxr-xr-x"], ["notes.md", false, 5120], ["backup.tar.gz", false, 73400320]]);
+R("/home/demo/projects", [["hi-way", true], ["README.md", false, 900]]);
+R("/home/demo/projects/hi-way", [["src", true], ["package.json", false, 751]]);
+R("/home/demo/projects/hi-way/src", []);
+R("/home/demo/logs", Array.from({ length: 40 }, (_, i) => [`app-${String(i + 1).padStart(2, "0")}.log`, false, 1000 * (i + 1) * 37] as [string, boolean, number]));
+R("/home/demo/.ssh", [["authorized_keys", false, 400, "-rw-------"]]);
+R("/etc", [["hosts", false, 220], ["ssh", true], ["nginx", true]]);
+R("/etc/ssh", [["sshd_config", false, 3300]]);
+R("/etc/nginx", [["nginx.conf", false, 2600]]);
+R("/var", [["log", true]]);
+R("/var/log", [["syslog", false, 980000], ["auth.log", false, 120000, "-rw-r-----"]]);
+R("/tmp", []);
+
+const localFs: FsTree = new Map();
+const L = (dir: string, items: [string, boolean, number?][]) => localFs.set(dir, items.map(([n, d, s]) => fe(dir, n, d, s ?? 0, "\\", "")));
+L("C:\\", [["Users", true], ["Windows", true]]);
+L("C:\\Users", [["demo", true]]);
+L("C:\\Users\\demo", [["Documents", true], ["Downloads", true], [".ssh", true], ["todo.txt", false, 321]]);
+L("C:\\Users\\demo\\Documents", [["report.pdf", false, 2400000], ["photos", true]]);
+L("C:\\Users\\demo\\Documents\\photos", [["beach.jpg", false, 3500000]]);
+L("C:\\Users\\demo\\Downloads", [["installer.exe", false, 52000000]]);
+L("C:\\Users\\demo\\.ssh", [["id_ed25519", false, 411], ["id_ed25519.pub", false, 98], ["known_hosts", false, 2200]]);
+L("C:\\Windows", []);
+L("D:\\", [["Backups", true]]);
+L("D:\\Backups", []);
+
+function norm(p: string, sep: string) {
+  if (sep === "/") return p === "/" ? "/" : p.replace(/\/+$/, "") || "/";
+  return /^[A-Za-z]:\\?$/.test(p) ? p.slice(0, 2) + "\\" : p.replace(/\\+$/, "");
+}
+function list(fs: FsTree, p: string, sep: string) {
+  const e = fs.get(norm(p, sep));
+  if (!e) throw `No such file or directory: ${p}`;
+  return e.map((x) => ({ ...x }));
+}
+function parentOf(p: string, sep: string) {
+  const i = p.lastIndexOf(sep);
+  const parent = i <= 0 ? sep : p.slice(0, i);
+  return sep === "\\" && /^[A-Za-z]:$/.test(parent) ? parent + "\\" : parent;
+}
+function addEntry(fs: FsTree, path: string, sep: string, isDir: boolean, size: number) {
+  const dir = norm(parentOf(path, sep), sep);
+  const name = path.slice(path.lastIndexOf(sep) + 1);
+  const items = fs.get(dir);
+  if (!items) throw `No such directory: ${dir}`;
+  const idx = items.findIndex((x) => x.name === name);
+  const e = fe(dir, name, isDir, size, sep, sep === "/" ? undefined : "");
+  if (idx >= 0) items[idx] = e;
+  else items.push(e);
+  if (isDir && !fs.has(path)) fs.set(path, []);
+}
+function removeEntry(fs: FsTree, path: string, sep: string) {
+  const dir = norm(parentOf(path, sep), sep);
+  const items = fs.get(dir);
+  if (!items) throw `No such file: ${path}`;
+  const idx = items.findIndex((x) => x.path === path);
+  if (idx < 0) throw `No such file: ${path}`;
+  items.splice(idx, 1);
+  for (const k of [...fs.keys()]) if (k === path || k.startsWith(path + sep)) fs.delete(k);
+}
+function findEntry(fs: FsTree, path: string, sep: string) {
+  return fs.get(norm(parentOf(path, sep), sep))?.find((x) => x.path === path);
+}
+
+// ── transfers ──
+const transfers = new Map<string, { cancel: () => void }>();
+function simulateTransfer(id: string, size: number, name: string, ch: Chan<TransferProgress>, onDone: () => void) {
+  return new Promise<void>((resolve, reject) => {
+    const total = size || 4_000_000;
+    let bytes = 0;
+    const step = Math.max(64 * 1024, Math.floor(total / 40));
+    const timer = setInterval(() => {
+      bytes = Math.min(total, bytes + step * (0.6 + Math.random() * 0.8));
+      ch.onmessage({ transferId: id, bytes: Math.floor(bytes), total, currentFile: name, done: bytes >= total });
+      if (bytes >= total) {
+        clearInterval(timer);
+        transfers.delete(id);
+        onDone();
+        resolve();
+      }
+    }, 100);
+    transfers.set(id, {
+      cancel: () => {
+        clearInterval(timer);
+        transfers.delete(id);
+        reject("CANCELLED");
+      },
+    });
+  });
+}
+
+// ── forwards / keys ──
+const forwards: ActiveForward[] = [];
+const keys: KeyInfo[] = [
+  {
+    privatePath: "C:\\Users\\demo\\.ssh\\id_ed25519",
+    publicPath: "C:\\Users\\demo\\.ssh\\id_ed25519.pub",
+    publicKey: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIHiWayDemoKeyDemoKeyDemoKeyDemoKeyDemoKey demo@laptop",
+    fingerprint: "SHA256:q1w2e3r4t5y6u7i8o9p0AsDfGhJkLzXcVbNm1234567",
+    algorithm: "ssh-ed25519",
+    encrypted: false,
+  },
+];
+
+function randomFp() {
+  const c = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  return "SHA256:" + Array.from({ length: 43 }, () => c[Math.floor(Math.random() * c.length)]).join("");
+}
+
+async function handle(cmd: string, a: Args): Promise<unknown> {
+  switch (cmd) {
+    // store
+    case "store_load":
+      await sleep(150);
+      return { folders: structuredClone(folders), sessions: structuredClone(sessions) };
+    case "store_upsert_session": {
+      const s = structuredClone(a.session as SessionProfile);
+      const old = sessions.find((x) => x.id === s.id);
+      const pw = a.password as string | null;
+      const pp = a.passphrase as string | null;
+      s.hasPassword = pw === "" || !s.savePassword ? false : pw ? true : !!old?.hasPassword;
+      s.hasPassphrase = pp === "" || !s.savePassword ? false : pp ? true : !!old?.hasPassphrase;
+      const i = sessions.findIndex((x) => x.id === s.id);
+      if (i >= 0) sessions[i] = s;
+      else sessions.push(s);
+      return structuredClone(s);
+    }
+    case "store_delete_session": {
+      const i = sessions.findIndex((x) => x.id === a.id);
+      if (i >= 0) sessions.splice(i, 1);
+      return null;
+    }
+    case "store_set_folders":
+      folders.splice(0, folders.length, ...(a.folders as Folder[]));
+      return null;
+
+    // ssh
+    case "ssh_connect": {
+      const req = a.req as { sessionId?: string; profile?: SessionProfile; password?: string; passphrase?: string };
+      const prof = req.sessionId ? sessions.find((s) => s.id === req.sessionId) : req.profile;
+      if (!prof) throw "Unknown session";
+      await sleep(400);
+      if (prof.host.includes("fail")) throw `Connection refused: ${prof.host}:${prof.port} (os error 10061)`;
+      if (prof.host.includes("new") || prof.host.includes("changed")) {
+        const requestId = crypto.randomUUID();
+        const ok = await new Promise<boolean>((resolve) => {
+          hostKeyWaiters.set(requestId, resolve);
+          void emit("hostkey-prompt", {
+            requestId,
+            host: prof.host,
+            port: prof.port,
+            keyType: "ssh-ed25519",
+            fingerprint: randomFp(),
+            status: prof.host.includes("changed") ? "changed" : "unknown",
+          });
+        });
+        if (!ok) throw "Host key rejected by user";
+      }
+      if (prof.host.includes("auth") && !prof.hasPassword) {
+        if (!req.password) throw "AUTH_REQUIRED:password:The server asks for a password.";
+        if (req.password === "wrong") throw "AUTH_REQUIRED:password:Permission denied, please try again.";
+      }
+      const connId = crypto.randomUUID();
+      const label = `${prof.username}@${prof.host}${prof.port !== 22 ? ":" + prof.port : ""}`;
+      conns.set(connId, { label, sessionId: req.sessionId ?? null, profile: prof, terms: new Set() });
+      for (const f of prof.forwards.filter((x) => x.autoStart)) {
+        forwards.push({ forwardId: crypto.randomUUID(), connId, spec: f, boundPort: f.bindPort });
+      }
+      return { connId, label, sessionId: req.sessionId ?? null };
+    }
+    case "ssh_disconnect":
+      await sleep(100);
+      dropConn(a.connId as string, "disconnected");
+      return null;
+    case "conn_list":
+      return [...conns.entries()].map(([connId, c]) => ({ connId, label: c.label, sessionId: c.sessionId }));
+    case "ssh_hostkey_respond":
+      hostKeyWaiters.get(a.requestId as string)?.(!!a.accept);
+      hostKeyWaiters.delete(a.requestId as string);
+      return null;
+
+    // terminals
+    case "term_open": {
+      const c = conns.get(a.connId as string);
+      if (!c) throw "Connection not found";
+      await sleep(120);
+      const termId = crypto.randomUUID();
+      const sh: Shell = {
+        connId: a.connId as string,
+        ch: a.onData as Chan<ArrayBuffer>,
+        line: "",
+        cols: a.cols as number,
+        rows: a.rows as number,
+        user: c.profile.username,
+        host: c.profile.host.split(".")[0],
+      };
+      shells.set(termId, sh);
+      c.terms.add(termId);
+      setTimeout(() => {
+        out(sh, `\x1b[90mHi-Way mock shell — ${c.label} (type "help")\x1b[0m\r\nLast login: ${new Date().toUTCString()}\r\n`);
+        if (a.runStartup && c.profile.startupCommand) {
+          out(sh, prompt(sh) + c.profile.startupCommand + "\r\n");
+          out(sh, " 12:00:01 up 42 days,  3:14,  1 user,  load average: 0.08, 0.03, 0.01\r\n");
+        }
+        out(sh, prompt(sh));
+      }, 30);
+      return termId;
+    }
+    case "term_write": {
+      const sh = shells.get(a.termId as string);
+      if (!sh) throw "Terminal is closed";
+      for (const ch of a.data as string) {
+        if (ch === "\r") {
+          out(sh, "\r\n");
+          const l = sh.line;
+          sh.line = "";
+          runCommand(a.termId as string, sh, l);
+        } else if (ch === "\x7f") {
+          if (sh.line) {
+            sh.line = sh.line.slice(0, -1);
+            out(sh, "\b \b");
+          }
+        } else if (ch === "\x03") {
+          sh.line = "";
+          out(sh, "^C\r\n" + prompt(sh));
+        } else if (ch < " ") {
+          out(sh, "^" + String.fromCharCode(ch.charCodeAt(0) + 64));
+        } else if (ch === "\x1b") {
+          /* ignore */
+        } else {
+          sh.line += ch;
+          out(sh, ch);
+        }
+      }
+      return null;
+    }
+    case "term_resize": {
+      const sh = shells.get(a.termId as string);
+      if (sh) {
+        sh.cols = a.cols as number;
+        sh.rows = a.rows as number;
+      }
+      return null;
+    }
+    case "term_close":
+      shells.delete(a.termId as string);
+      return null;
+
+    // sftp
+    case "sftp_open":
+      if (!conns.has(a.connId as string)) throw "Connection not found";
+      await sleep(200);
+      return crypto.randomUUID();
+    case "sftp_close":
+      return null;
+    case "sftp_home":
+      return "/home/demo";
+    case "sftp_list":
+      await sleep(80);
+      return list(remoteFs, a.path as string, "/");
+    case "sftp_mkdir":
+      addEntry(remoteFs, a.path as string, "/", true, 0);
+      return null;
+    case "sftp_remove":
+      removeEntry(remoteFs, a.path as string, "/");
+      return null;
+    case "sftp_rename": {
+      const e = findEntry(remoteFs, a.from as string, "/");
+      if (!e) throw "No such file";
+      removeEntry(remoteFs, a.from as string, "/");
+      addEntry(remoteFs, a.to as string, "/", e.isDir, e.size);
+      return null;
+    }
+    case "sftp_chmod": {
+      const e = findEntry(remoteFs, a.path as string, "/");
+      if (!e) throw "No such file";
+      const m = a.mode as number;
+      const bits = (n: number) => (n & 4 ? "r" : "-") + (n & 2 ? "w" : "-") + (n & 1 ? "x" : "-");
+      e.permissions = (e.isDir ? "d" : "-") + bits((m >> 6) & 7) + bits((m >> 3) & 7) + bits(m & 7);
+      return null;
+    }
+    case "sftp_download": {
+      const src = findEntry(remoteFs, a.remotePath as string, "/");
+      if (!src) throw "No such remote file";
+      return simulateTransfer(a.transferId as string, src.size, src.name, a.onProgress as Chan<TransferProgress>, () =>
+        addEntry(localFs, a.localPath as string, "\\", src.isDir, src.size),
+      );
+    }
+    case "sftp_upload": {
+      const src = findEntry(localFs, a.localPath as string, "\\");
+      const size = src?.size ?? 1_500_000;
+      const name = (a.localPath as string).split(/[\\/]/).pop() ?? "file";
+      return simulateTransfer(a.transferId as string, size, name, a.onProgress as Chan<TransferProgress>, () =>
+        addEntry(remoteFs, a.remotePath as string, "/", src?.isDir ?? false, size),
+      );
+    }
+    case "transfer_cancel":
+      transfers.get(a.transferId as string)?.cancel();
+      return null;
+    case "local_home":
+      return "C:\\Users\\demo";
+    case "local_drives":
+      return ["C:\\", "D:\\"];
+    case "local_list":
+      await sleep(40);
+      return list(localFs, a.path as string, "\\");
+    case "local_mkdir": {
+      const p = a.path as string;
+      if (findEntry(localFs, p, "\\")) throw `Already exists: ${p}`;
+      addEntry(localFs, p, "\\", true, 0);
+      return null;
+    }
+    case "local_rename": {
+      const from = a.from as string;
+      const to = a.to as string;
+      const e = findEntry(localFs, from, "\\");
+      if (!e) throw `No such file: ${from}`;
+      if (findEntry(localFs, to, "\\")) throw `Target already exists: ${to}`;
+      removeEntry(localFs, from, "\\");
+      addEntry(localFs, to, "\\", e.isDir, e.size);
+      return null;
+    }
+    case "local_remove":
+      for (const p of a.paths as string[]) removeEntry(localFs, p, "\\"); // "Recycle Bin"
+      return null;
+
+    // forwards
+    case "forward_start": {
+      const spec = a.spec as ActiveForward["spec"];
+      if (!conns.has(a.connId as string)) throw "Connection not found";
+      if (forwards.some((f) => f.spec.bindPort === spec.bindPort && spec.bindPort !== 0)) throw `Address already in use: ${spec.bindHost}:${spec.bindPort}`;
+      const af = { forwardId: crypto.randomUUID(), connId: a.connId as string, spec, boundPort: spec.bindPort || 40000 + Math.floor(Math.random() * 2000) };
+      forwards.push(af);
+      return af;
+    }
+    case "forward_stop": {
+      const i = forwards.findIndex((f) => f.forwardId === a.forwardId);
+      if (i >= 0) forwards.splice(i, 1);
+      return null;
+    }
+    case "forward_list":
+      return forwards.filter((f) => !a.connId || f.connId === a.connId);
+
+    // keys
+    case "key_default_dir":
+      return "C:\\Users\\demo\\.ssh";
+    case "key_list_default":
+      return structuredClone(keys);
+    case "key_inspect": {
+      const p = a.path as string;
+      const k = keys.find((x) => x.privatePath === p || x.publicPath === p);
+      if (k) return structuredClone(k);
+      throw `Cannot read key file: ${p}`;
+    }
+    case "key_generate": {
+      await sleep(500);
+      const p = a.path as string;
+      const exists = keys.findIndex((k) => k.privatePath === p);
+      if (exists >= 0 && !a.overwrite) throw `File exists: ${p}`;
+      const algo = a.algorithm as string;
+      const alg = algo === "ed25519" ? "ssh-ed25519" : algo === "ecdsa-p256" ? "ecdsa-sha2-nistp256" : "ssh-rsa";
+      const k: KeyInfo = {
+        privatePath: p,
+        publicPath: p + ".pub",
+        publicKey: `${alg} AAAA${btoa(crypto.randomUUID()).replace(/=/g, "")}${btoa(crypto.randomUUID()).replace(/=/g, "")} ${a.comment}`,
+        fingerprint: randomFp(),
+        algorithm: alg,
+        encrypted: !!a.passphrase,
+      };
+      if (exists >= 0) keys[exists] = k;
+      else keys.push(k);
+      return k;
+    }
+    case "key_install":
+      await sleep(300);
+      if (!conns.has(a.connId as string)) throw "Connection not found";
+      return null;
+
+    // plugins
+    case "plugin:dialog|open":
+      return "C:\\Users\\demo\\.ssh\\id_ed25519";
+    case "plugin:opener|open_url":
+      window.open(String((a as { url?: string }).url), "_blank");
+      return null;
+    case "plugin:opener|reveal_item_in_dir":
+      return null;
+    default:
+      throw `mock: unknown command ${cmd}`;
+  }
+}
+
+export function installMockBackend() {
+  (window as unknown as { __HIWAY_MOCK__: boolean }).__HIWAY_MOCK__ = true;
+  mockIPC((cmd, payload) => handle(cmd, (payload ?? {}) as Args), { shouldMockEvents: true });
+  console.info("%c[Hi-Way] mock backend active (browser dev mode)", "color:#f5b82e");
+}

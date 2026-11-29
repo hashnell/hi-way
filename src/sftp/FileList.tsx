@@ -1,0 +1,405 @@
+import { type KeyboardEvent, type MouseEvent, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import type { FileEntry } from "../api";
+import { Icon } from "../components/Icon";
+import { type DragPayload, beginDrag, useDropTarget } from "../lib/dnd";
+import { cls, formatBytes, formatMtime } from "../lib/util";
+import { type MenuItem, showMenu } from "../state/ui";
+import { crumbs } from "./paths";
+import type { Browser } from "./useBrowser";
+
+export type Side = "local" | "remote";
+type SortKey = "name" | "size" | "mtime" | "permissions";
+
+export interface FilesDragData {
+  paneId: string;
+  side: Side;
+  entries: FileEntry[];
+}
+
+export interface FileListProps {
+  side: Side;
+  paneId: string;
+  title: ReactNode;
+  browser: Browser;
+  parentOf: (p: string) => string | null;
+  drives?: string[];
+  onHome: () => void;
+  onOpenFile: (e: FileEntry) => void;
+  onDropFiles: (data: FilesDragData, destDir: string) => void;
+  menuFor: (selected: FileEntry[]) => MenuItem[];
+  onDelete?: (sel: FileEntry[]) => void;
+  onRename?: (e: FileEntry) => void;
+  onMkdir?: () => void;
+  transferLabel: string;
+  onTransfer: (sel: FileEntry[]) => void;
+  dropAttr?: Record<string, string>;
+}
+
+export function FileList(p: FileListProps) {
+  const { browser, side, paneId } = p;
+  const [sort, setSort] = useState<{ key: SortKey; asc: boolean }>({ key: "name", asc: true });
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [cursor, setCursor] = useState<string | null>(null);
+  const [anchor, setAnchor] = useState<string | null>(null);
+  const [editing, setEditing] = useState(false);
+  const [pathInput, setPathInput] = useState("");
+  const listRef = useRef<HTMLDivElement>(null);
+
+  const rows = useMemo(() => {
+    const dir = sort.asc ? 1 : -1;
+    const arr = [...browser.entries];
+    arr.sort((a, b) => {
+      if (a.isDir !== b.isDir) return a.isDir ? -1 : 1;
+      let r = 0;
+      switch (sort.key) {
+        case "size":
+          r = a.size - b.size;
+          break;
+        case "mtime":
+          r = (a.mtime ?? 0) - (b.mtime ?? 0);
+          break;
+        case "permissions":
+          r = a.permissions.localeCompare(b.permissions);
+          break;
+      }
+      if (r === 0) r = a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" });
+      return r * dir;
+    });
+    return arr;
+  }, [browser.entries, sort]);
+
+  // clear selection when directory changes
+  useEffect(() => {
+    setSelected(new Set());
+    setCursor(null);
+    setAnchor(null);
+  }, [browser.path]);
+
+  const parent = browser.path ? p.parentOf(browser.path) : null;
+  const selEntries = () => rows.filter((r) => selected.has(r.path));
+
+  const open = (e: FileEntry) => {
+    if (e.isDir) void browser.navigate(e.path);
+    else p.onOpenFile(e);
+  };
+
+  const clickRow = (ev: MouseEvent, e: FileEntry) => {
+    listRef.current?.focus();
+    if (ev.shiftKey && anchor) {
+      const a = rows.findIndex((r) => r.path === anchor);
+      const b = rows.findIndex((r) => r.path === e.path);
+      const [lo, hi] = a < b ? [a, b] : [b, a];
+      const s = new Set(ev.ctrlKey ? selected : []);
+      rows.slice(lo, hi + 1).forEach((r) => s.add(r.path));
+      setSelected(s);
+    } else if (ev.ctrlKey || ev.metaKey) {
+      const s = new Set(selected);
+      if (s.has(e.path)) s.delete(e.path);
+      else s.add(e.path);
+      setSelected(s);
+      setAnchor(e.path);
+    } else {
+      setSelected(new Set([e.path]));
+      setAnchor(e.path);
+    }
+    setCursor(e.path);
+  };
+
+  const contextRow = (ev: MouseEvent, e: FileEntry | null) => {
+    ev.preventDefault();
+    ev.stopPropagation();
+    let sel: FileEntry[] = [];
+    if (e) {
+      if (!selected.has(e.path)) {
+        setSelected(new Set([e.path]));
+        setAnchor(e.path);
+        setCursor(e.path);
+        sel = [e];
+      } else sel = selEntries();
+    } else {
+      setSelected(new Set());
+    }
+    showMenu(ev, p.menuFor(sel));
+  };
+
+  const onKeyDown = (ev: KeyboardEvent) => {
+    if (editing) return;
+    const idx = cursor ? rows.findIndex((r) => r.path === cursor) : -1;
+    const moveTo = (i: number) => {
+      const r = rows[Math.max(0, Math.min(rows.length - 1, i))];
+      if (!r) return;
+      setCursor(r.path);
+      if (ev.shiftKey && anchor) {
+        const a = rows.findIndex((x) => x.path === anchor);
+        const b = rows.indexOf(r);
+        const [lo, hi] = a < b ? [a, b] : [b, a];
+        setSelected(new Set(rows.slice(lo, hi + 1).map((x) => x.path)));
+      } else {
+        setSelected(new Set([r.path]));
+        setAnchor(r.path);
+      }
+      listRef.current?.querySelector(`[data-path="${CSS.escape(r.path)}"]`)?.scrollIntoView({ block: "nearest" });
+    };
+    switch (ev.key) {
+      case "ArrowDown":
+        ev.preventDefault();
+        moveTo(idx + 1);
+        break;
+      case "ArrowUp":
+        ev.preventDefault();
+        moveTo(idx - 1);
+        break;
+      case "Home":
+        ev.preventDefault();
+        moveTo(0);
+        break;
+      case "End":
+        ev.preventDefault();
+        moveTo(rows.length - 1);
+        break;
+      case "Enter": {
+        ev.preventDefault();
+        const r = rows[idx];
+        if (r) open(r);
+        break;
+      }
+      case "Backspace":
+        ev.preventDefault();
+        if (parent) void browser.navigate(parent);
+        break;
+      case "Delete":
+        if (p.onDelete && selected.size) {
+          ev.preventDefault();
+          p.onDelete(selEntries());
+        }
+        break;
+      case "F2":
+        if (p.onRename && rows[idx]) {
+          ev.preventDefault();
+          p.onRename(rows[idx]);
+        }
+        break;
+      case "F5":
+        ev.preventDefault();
+        void browser.refresh();
+        break;
+      case "a":
+        if (ev.ctrlKey || ev.metaKey) {
+          ev.preventDefault();
+          setSelected(new Set(rows.map((r) => r.path)));
+        }
+        break;
+      case "l":
+        if (ev.ctrlKey) {
+          ev.preventDefault();
+          startEdit();
+        }
+        break;
+    }
+  };
+
+  const startEdit = () => {
+    setPathInput(browser.path);
+    setEditing(true);
+  };
+
+  const { dropProps, isOver } = useDropTarget({
+    accept: (d: DragPayload) => d.type === "files" && d.data.paneId === paneId && d.data.side !== side && !!browser.path,
+    onDrop: (d) => p.onDropFiles(d.data as FilesDragData, browser.path),
+  });
+
+  const sortBtn = (key: SortKey, label: string, className: string) => (
+    <div
+      className={cls("fl-th", className, sort.key === key && "fl-th--active")}
+      onClick={() => setSort((s) => ({ key, asc: s.key === key ? !s.asc : true }))}
+    >
+      {label}
+      {sort.key === key && <span className="fl-sort">{sort.asc ? "▲" : "▼"}</span>}
+    </div>
+  );
+
+  return (
+    <div className={cls("fl", isOver && "fl--drop")} {...dropProps} {...p.dropAttr}>
+      <div className="fl-toolbar">
+        <span className="fl-title">{p.title}</span>
+        {p.drives && p.drives.length > 1 && (
+          <select
+            className="input input--sm fl-drives"
+            value={p.drives.find((d) => browser.path.toUpperCase().startsWith(d.toUpperCase().replace(/[\\/]$/, ""))) ?? ""}
+            onChange={(e) => void browser.navigate(e.target.value)}
+            title="Drive"
+          >
+            <option value="" disabled>
+              Drive
+            </option>
+            {p.drives.map((d) => (
+              <option key={d} value={d}>
+                {d}
+              </option>
+            ))}
+          </select>
+        )}
+        <button className="icon-btn" title="Up (Backspace)" disabled={!parent} onClick={() => parent && void browser.navigate(parent)}>
+          <Icon name="up" size={14} />
+        </button>
+        <button className="icon-btn" title="Home" onClick={p.onHome}>
+          <Icon name="home" size={14} />
+        </button>
+        <button className="icon-btn" title="Refresh (F5)" onClick={() => void browser.refresh()}>
+          <Icon name="refresh" size={14} />
+        </button>
+        {p.onMkdir && (
+          <button className="icon-btn" title="New folder" onClick={p.onMkdir} disabled={!browser.path}>
+            <Icon name="folderPlus" size={14} />
+          </button>
+        )}
+        <button
+          className="btn btn--sm fl-transfer"
+          disabled={!selected.size}
+          onClick={() => p.onTransfer(selEntries())}
+          title={p.transferLabel}
+        >
+          <Icon name={side === "local" ? "upload" : "download"} size={13} /> <span className="fl-transfer__label">{p.transferLabel}</span>
+        </button>
+      </div>
+      <div className="fl-path">
+        {editing ? (
+          <input
+            className="input input--sm mono"
+            autoFocus
+            value={pathInput}
+            onChange={(e) => setPathInput(e.target.value)}
+            onBlur={() => setEditing(false)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                setEditing(false);
+                void browser.navigate(pathInput.trim());
+                listRef.current?.focus();
+              } else if (e.key === "Escape") {
+                e.stopPropagation();
+                setEditing(false);
+              }
+            }}
+            spellCheck={false}
+          />
+        ) : (
+          <div className="crumbs" onDoubleClick={startEdit} title="Double-click (or Ctrl+L) to type a path">
+            {crumbs(browser.path, side === "local").map((c, i) => (
+              <span key={c.path} className="crumb-wrap">
+                {i > 0 && <span className="crumb-sep">›</span>}
+                <button className="crumb" onClick={() => void browser.navigate(c.path)}>
+                  {c.label}
+                </button>
+              </span>
+            ))}
+            <button className="icon-btn crumbs-edit" onClick={startEdit} title="Edit path">
+              <Icon name="edit" size={12} />
+            </button>
+          </div>
+        )}
+      </div>
+      <div className="fl-head">
+        {sortBtn("name", "Name", "fl-c-name")}
+        {sortBtn("size", "Size", "fl-c-size")}
+        {sortBtn("mtime", "Modified", "fl-c-mtime")}
+        {sortBtn("permissions", "Perms", "fl-c-perm")}
+      </div>
+      <div
+        className="fl-body"
+        ref={listRef}
+        tabIndex={0}
+        onKeyDown={onKeyDown}
+        onContextMenu={(e) => contextRow(e, null)}
+        onMouseDown={(e) => {
+          if (e.target === e.currentTarget) setSelected(new Set());
+        }}
+      >
+        {browser.error && (
+          <div className="fl-error">
+            <span>{browser.error}</span>
+            <button className="btn btn--sm" onClick={() => void browser.refresh()}>
+              Retry
+            </button>
+          </div>
+        )}
+        {parent && (
+          <div className="fl-row fl-row--parent" onDoubleClick={() => void browser.navigate(parent)}>
+            <div className="fl-c-name">
+              <Icon name="up" size={14} /> ..
+            </div>
+          </div>
+        )}
+        {rows.map((e) => (
+          <Row
+            key={e.path}
+            entry={e}
+            selected={selected.has(e.path)}
+            cursor={cursor === e.path}
+            side={side}
+            paneId={paneId}
+            onClick={(ev) => clickRow(ev, e)}
+            onDoubleClick={() => open(e)}
+            onContextMenu={(ev) => contextRow(ev, e)}
+            dragEntries={() => (selected.has(e.path) ? selEntries() : [e])}
+            onDropFiles={p.onDropFiles}
+          />
+        ))}
+        {!rows.length && !browser.loading && !browser.error && browser.path && <div className="fl-empty">Empty folder</div>}
+        {browser.loading && <div className="fl-loading">Loading…</div>}
+      </div>
+      <div className="fl-status">
+        {rows.length} item{rows.length === 1 ? "" : "s"}
+        {selected.size > 0 &&
+          ` · ${selected.size} selected (${formatBytes(selEntries().reduce((a, b) => a + (b.isDir ? 0 : b.size), 0))})`}
+      </div>
+    </div>
+  );
+}
+
+function Row(props: {
+  entry: FileEntry;
+  selected: boolean;
+  cursor: boolean;
+  side: Side;
+  paneId: string;
+  onClick: (e: MouseEvent) => void;
+  onDoubleClick: () => void;
+  onContextMenu: (e: MouseEvent) => void;
+  dragEntries: () => FileEntry[];
+  onDropFiles: (data: FilesDragData, destDir: string) => void;
+}) {
+  const e = props.entry;
+  const { dropProps, isOver } = useDropTarget({
+    accept: (d) => e.isDir && d.type === "files" && d.data.paneId === props.paneId && d.data.side !== props.side,
+    onDrop: (d) => props.onDropFiles(d.data as FilesDragData, e.path),
+  });
+  return (
+    <div
+      className={cls("fl-row", props.selected && "fl-row--sel", props.cursor && "fl-row--cursor", isOver && "fl-row--drop")}
+      data-path={e.path}
+      {...dropProps}
+      onClick={props.onClick}
+      onDoubleClick={props.onDoubleClick}
+      onContextMenu={props.onContextMenu}
+      onPointerDown={(ev) =>
+        beginDrag(ev, () => {
+          const entries = props.dragEntries();
+          return {
+            type: "files",
+            data: { paneId: props.paneId, side: props.side, entries } satisfies FilesDragData,
+            label: entries.length === 1 ? entries[0].name : `${entries.length} items`,
+          };
+        })
+      }
+    >
+      <div className="fl-c-name" title={e.name}>
+        <Icon name={e.isDir ? "folder" : "file"} size={14} className={e.isDir ? "ic-dir" : "ic-file"} />
+        <span className="fl-name">{e.name}</span>
+        {e.isSymlink && <span className="fl-link">↪</span>}
+      </div>
+      <div className="fl-c-size">{e.isDir ? "" : formatBytes(e.size)}</div>
+      <div className="fl-c-mtime">{formatMtime(e.mtime)}</div>
+      <div className="fl-c-perm mono">{e.permissions}</div>
+    </div>
+  );
+}

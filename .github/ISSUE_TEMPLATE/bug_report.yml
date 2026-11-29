@@ -1,0 +1,45 @@
+name: Bug report
+description: Something doesn't work as expected
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting! **Security issues:** please use *Security → Report a vulnerability* instead.
+        Don't paste passwords, private keys, or real hostnames/IPs you'd rather keep private.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What did you do, what did you expect, and what happened instead?
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Connect to …
+        2. Split the pane with Ctrl+B %
+        3. …
+  - type: input
+    id: version
+    attributes:
+      label: Hi-Way version
+      placeholder: e.g. 0.1.0
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Windows version
+      placeholder: e.g. Windows 11 24H2
+  - type: input
+    id: server
+    attributes:
+      label: SSH server (if relevant)
+      placeholder: e.g. OpenSSH 9.6 on Ubuntu 24.04
+  - type: textarea
+    id: logs
+    attributes:
+      label: Error messages / screenshots

@@ -1,0 +1,60 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-test:
+    name: Build & test (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4 # version comes from "packageManager" in package.json
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: lts/*
+          cache: pnpm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Install JS dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Type-check & build frontend
+        run: pnpm build
+
+      - name: Rust tests
+        working-directory: src-tauri
+        run: cargo test --lib --locked
+
+      - name: Build dev SSH server example
+        working-directory: src-tauri
+        run: cargo build --example dev_server --locked
+
+      # Report-only until the codebase has been brought clean under clippy/rustfmt.
+      - name: Clippy (report only)
+        working-directory: src-tauri
+        continue-on-error: true
+        run: cargo clippy --all-targets --locked
+
+      - name: rustfmt (report only)
+        working-directory: src-tauri
+        continue-on-error: true
+        run: cargo fmt --check

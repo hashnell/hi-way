@@ -1,0 +1,59 @@
+[package]
+name = "hi-way"
+version = "0.1.0"
+description = "Hi-Way — SSH / SFTP client"
+authors = ["Doro Labs"]
+license = "MIT OR Apache-2.0"
+readme = "../README.md"
+edition = "2024"
+
+# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+
+[lib]
+# The `_lib` suffix may seem redundant but it is necessary
+# to make the lib name unique and wouldn't conflict with the bin name.
+# This seems to be only an issue on Windows, see https://github.com/rust-lang/cargo/issues/8519
+name = "hi_way_lib"
+# rlib only: cdylib exceeds the MinGW export-ordinal limit (65535); add staticlib/cdylib back only for mobile targets
+crate-type = ["rlib"]
+
+[build-dependencies]
+embed-resource = "3"
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-opener = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+russh = { version = "0.65", default-features = false, features = ["ring", "rsa", "flate2"] }
+russh-sftp = "4"
+tokio = { version = "1.54.1", features = ["full"] }
+anyhow = "1.0.105"
+uuid = { version = "1.29.3", features = ["v4"] }
+dirs = "7.0.0"
+base64 = "0.23.1"
+tauri-plugin-dialog = "2"
+hex = "0.4.3"
+sha2 = "0.11.1"
+rand = "0.10"
+trash = "5"
+
+
+# Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3
+panic = "abort"
+strip = true
+
+[target."cfg(windows)".dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Memory"] }
+
+# Keep debug builds small (disk space is tight): line tables for our crate, no debuginfo for deps.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

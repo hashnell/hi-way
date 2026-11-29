@@ -1,0 +1,127 @@
+import { useState } from "react";
+import { cls } from "../lib/util";
+import { DEFAULT_FONT, comboFromEvent, useSettings } from "../state/settings";
+import { openModal } from "../state/ui";
+import { THEMES, getTheme } from "../terminal/themes";
+import { Modal } from "./Modal";
+
+function PrefixCapture({ value, onChange }: { value: string; onChange: (v: string) => void }) {
+  const [capturing, setCapturing] = useState(false);
+  return (
+    <div className="input-row">
+      <button
+        type="button"
+        className={cls("input", "key-capture", capturing && "key-capture--on")}
+        onClick={() => setCapturing(true)}
+        onBlur={() => setCapturing(false)}
+        onKeyDown={(e) => {
+          if (!capturing) return;
+          e.preventDefault();
+          e.stopPropagation();
+          if (e.key === "Escape") return setCapturing(false);
+          const combo = comboFromEvent(e);
+          if (!combo) return;
+          onChange(combo);
+          setCapturing(false);
+        }}
+      >
+        {capturing ? "Press a key combination…" : <kbd>{value}</kbd>}
+      </button>
+      <button type="button" className="btn btn--sm btn--ghost" onClick={() => onChange("Ctrl+B")}>
+        Reset
+      </button>
+    </div>
+  );
+}
+
+function SettingsBody({ close }: { close: () => void }) {
+  const st = useSettings();
+  const preview = getTheme(st.theme).theme;
+  return (
+    <Modal title="Settings" onClose={close} width={560} footer={<>
+      <button className="btn btn--ghost" onClick={() => st.reset()}>Restore defaults</button>
+      <button className="btn btn--primary" onClick={close}>Done</button>
+    </>}>
+      <div className="form-grid">
+        <h4 className="field--wide">Appearance</h4>
+        <div className="field">
+          <span className="field__label">Interface</span>
+          <div className="radio-row">
+            {(["dark", "light"] as const).map((m) => (
+              <label key={m} className={cls("radio-pill", st.uiMode === m && "radio-pill--on")}>
+                <input type="radio" checked={st.uiMode === m} onChange={() => st.set({ uiMode: m })} />
+                {m === "dark" ? "Dark" : "Light"}
+              </label>
+            ))}
+          </div>
+        </div>
+        <label className="field">
+          <span className="field__label">Default terminal theme</span>
+          <select className="input" value={st.theme} onChange={(e) => st.set({ theme: e.target.value })}>
+            {THEMES.map((t) => (
+              <option key={t.key} value={t.key}>
+                {t.name}
+              </option>
+            ))}
+          </select>
+        </label>
+        <div className="field--wide theme-preview" style={{ background: preview.background, color: preview.foreground, fontFamily: st.fontFamily, fontSize: st.fontSize }}>
+          <span style={{ color: preview.green }}>user@hi-way</span>:<span style={{ color: preview.blue }}>~/projects</span>$ ls{" "}
+          <span style={{ color: preview.cyan }}>src</span> <span style={{ color: preview.yellow }}>build.sh</span>{" "}
+          <span style={{ color: preview.red }}>error.log</span> <span style={{ color: preview.magenta }}>notes.md</span>
+          <span className="theme-preview__cursor" style={{ background: preview.cursor }} />
+        </div>
+        <label className="field field--wide">
+          <span className="field__label">Terminal font family</span>
+          <div className="input-row">
+            <input className="input mono" value={st.fontFamily} onChange={(e) => st.set({ fontFamily: e.target.value })} spellCheck={false} />
+            <button type="button" className="btn btn--sm btn--ghost" onClick={() => st.set({ fontFamily: DEFAULT_FONT })}>
+              Default
+            </button>
+          </div>
+        </label>
+        <label className="field">
+          <span className="field__label">Font size</span>
+          <input className="input" type="number" min={8} max={32} value={st.fontSize} onChange={(e) => st.set({ fontSize: Math.max(8, Math.min(32, Number(e.target.value) || 14)) })} />
+        </label>
+        <label className="field">
+          <span className="field__label">Scrollback lines</span>
+          <input className="input" type="number" min={0} max={200000} step={1000} value={st.scrollback} onChange={(e) => st.set({ scrollback: Math.max(0, Number(e.target.value) || 0) })} />
+        </label>
+
+        <h4 className="field--wide">Behaviour</h4>
+        <label className="check field--wide">
+          <input type="checkbox" checked={st.copyOnSelect} onChange={(e) => st.set({ copyOnSelect: e.target.checked })} />
+          Copy on select
+        </label>
+        <label className="check field--wide">
+          <input type="checkbox" checked={st.cursorBlink} onChange={(e) => st.set({ cursorBlink: e.target.checked })} />
+          Blinking cursor
+        </label>
+        <label className="check field--wide">
+          <input type="checkbox" checked={st.confirmOnClose} onChange={(e) => st.set({ confirmOnClose: e.target.checked })} />
+          Confirm before closing panes / tabs with running shells
+        </label>
+        <label className="field">
+          <span className="field__label">Right click in terminal</span>
+          <select className="input" value={st.rightClick} onChange={(e) => st.set({ rightClick: e.target.value as "menu" | "paste" })}>
+            <option value="menu">Context menu</option>
+            <option value="paste">Copy selection / paste (Shift = menu)</option>
+          </select>
+        </label>
+        <div className="field">
+          <span className="field__label">Prefix key (tmux-style)</span>
+          <PrefixCapture value={st.prefixKey} onChange={(v) => st.set({ prefixKey: v })} />
+        </div>
+        <label className="field">
+          <span className="field__label">Sidebar width</span>
+          <input className="input" type="number" min={180} max={480} value={st.sidebarWidth} onChange={(e) => st.set({ sidebarWidth: Math.max(180, Math.min(480, Number(e.target.value) || 250)) })} />
+        </label>
+      </div>
+    </Modal>
+  );
+}
+
+export function openSettings() {
+  openModal((close) => <SettingsBody close={close} />);
+}

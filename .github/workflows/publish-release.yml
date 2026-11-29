@@ -1,0 +1,73 @@
+name: Publish scheduled release
+
+# Publishes the *draft* release created by release.yml at an exact time.
+#
+# GitHub's cron can start late (especially at the top of the hour) or occasionally drop a run,
+# so this starts early from three redundant triggers, waits until RELEASE_AT, then publishes.
+# The job is idempotent: whichever run gets there first publishes, the others see it's done.
+#
+# Manual fallback: Actions → "Publish scheduled release" → Run workflow  (publishes immediately).
+# After the release you can delete this file or update RELEASE_TAG / RELEASE_AT / cron for the next one.
+
+on:
+  schedule:
+    # cron is in UTC. Release: 2026-11-29 10:08 Asia/Taipei (UTC+8) = 02:08 UTC; runs start early and wait.
+    - cron: "15 1 29 11 *" # 09:15 Taipei
+    - cron: "35 1 29 11 *" # 09:35 Taipei
+    - cron: "50 1 29 11 *" # 09:50 Taipei
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-release
+  cancel-in-progress: false
+
+env:
+  RELEASE_TAG: v0.1.0
+  RELEASE_AT: "2026-11-29T10:08:00+08:00"
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Wait for release time, then publish the draft
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          target=$(date -d "$RELEASE_AT" +%s)
+
+          # The cron above also matches Nov 29 of later years — only act within a day of RELEASE_AT.
+          if [ "$EVENT" = "schedule" ] && [ $(( $(date +%s) - target )) -gt 86400 ]; then
+            echo "Release window for $RELEASE_TAG has passed; nothing to do."
+            exit 0
+          fi
+
+          state() { gh release view "$RELEASE_TAG" --json isDraft -q .isDraft 2>/dev/null || echo missing; }
+
+          s=$(state)
+          if [ "$s" = "missing" ]; then
+            echo "::error::Release $RELEASE_TAG not found. Push the tag first so the Release workflow creates the draft."
+            exit 1
+          fi
+          if [ "$s" = "false" ]; then echo "$RELEASE_TAG is already published."; exit 0; fi
+
+          if [ "$EVENT" = "schedule" ]; then
+            wait=$(( target - $(date +%s) ))
+            if [ "$wait" -gt 0 ]; then
+              echo "Waiting ${wait}s until $RELEASE_AT ..."
+              sleep "$wait"
+            fi
+          fi
+
+          # another run may have published while we waited
+          if [ "$(state)" = "false" ]; then echo "$RELEASE_TAG is already published."; exit 0; fi
+
+          gh release edit "$RELEASE_TAG" --draft=false --latest
+          echo "Published $RELEASE_TAG at $(date -u +%FT%TZ)"
