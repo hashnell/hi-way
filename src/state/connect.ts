@@ -35,6 +35,13 @@ export function parseAuthRequired(msg: string, fallbackKind: "password" | "passp
 
 const pending = new Set<string>();
 
+/** A saved password-auth session for the same user@host:port as an ad-hoc (quick connect) profile. */
+function matchingSession(p: SessionProfile): SessionProfile | undefined {
+  return getApp().sessions.find(
+    (x) => x.auth === "password" && x.host.toLowerCase() === p.host.toLowerCase() && x.port === p.port && x.username === p.username,
+  );
+}
+
 /** Runs the connect + auth-prompt loop. Resolves null if cancelled or failed (errors are toasted). */
 export async function connect(target: ConnectTarget): Promise<ConnInfo | null> {
   const s = getApp();
@@ -63,28 +70,48 @@ export async function connect(target: ConnectTarget): Promise<ConnInfo | null> {
           passphrase,
         });
         toast.dismiss(progressId);
-        getApp().addConnection({
-          connId: info.connId,
-          label: info.label,
-          sessionId: info.sessionId ?? target.sessionId ?? null,
-          profile: target.sessionId ? null : (target.profile ?? null),
-        });
+        let savedId: string | null = null;
         if (save && target.sessionId && session) {
           storeUpsertSession({ ...session, savePassword: true }, password ?? undefined, passphrase ?? undefined)
             .then((saved) => getApp().upsertSessionLocal(saved))
             .catch((e) => toast.error("Could not save credentials", e));
+        } else if (save && !target.sessionId && target.profile && password) {
+          // quick connect: store the password on the matching saved session, or save this one as a new session
+          const match = matchingSession(target.profile);
+          try {
+            const saved = await storeUpsertSession({ ...(match ?? target.profile), savePassword: true }, password);
+            getApp().upsertSessionLocal(saved);
+            savedId = saved.id;
+            toast.success(match ? `Password saved to “${saved.name}”` : `Saved “${saved.name}” to Sessions with its password`);
+          } catch (e) {
+            toast.error("Could not save the password", e);
+          }
         }
-        return info;
+        getApp().addConnection({
+          connId: info.connId,
+          label: info.label,
+          // linked to the saved session from now on, so a reconnect uses the stored password
+          sessionId: savedId ?? info.sessionId ?? target.sessionId ?? null,
+          profile: target.sessionId ? null : (target.profile ?? null),
+        });
+        return savedId ? { ...info, sessionId: savedId } : info;
       } catch (e) {
         const msg = errMsg(e);
         if (msg.startsWith(AUTH_REQUIRED)) {
           const parsed = parseAuthRequired(msg, session?.auth === "key" ? "passphrase" : "password");
+          const quickSave = !target.sessionId && target.profile?.auth === "password" && parsed.kind === "password";
+          const match = quickSave ? matchingSession(target.profile!) : undefined;
           const r = await authPrompt({
             kind: parsed.kind,
             target: label,
             message: parsed.message,
             retry: attempts > 0,
-            canSave: !!target.sessionId,
+            canSave: !!target.sessionId || quickSave,
+            saveLabel: !quickSave
+              ? undefined
+              : match
+                ? `Save password to session “${match.name || match.host}”`
+                : `Save password and add “${target.profile!.name}” to Sessions`,
           });
           attempts++;
           if (!r) {
@@ -174,6 +201,7 @@ export function openSftp(opts: { connId?: string; paneId?: string; newTab?: bool
   const connId = opts.connId ?? pane?.connId;
   if (!connId) return toast.info("Open a connection first");
   const c = getApp().connections[connId];
+  if (c?.local) return toast.info("SFTP is only available for SSH connections");
   if (!c || c.status !== "connected") return toast.warn("Connection is closed — reconnect first");
   if (opts.newTab || !pane || pane.connId !== connId) {
     getApp().openTab({ connId, kind: "sftp" });

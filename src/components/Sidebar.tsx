@@ -346,7 +346,9 @@ function SessionRow(props: { session: SessionProfile; depth: number; selected: b
 function ConnectionsList() {
   const conns = useApp((s) => s.connections);
   const panes = useApp((s) => s.panes);
-  const list = Object.values(conns).sort((a, b) => a.connectedAt - b.connectedAt);
+  const list = Object.values(conns)
+    .filter((c) => !c.local)
+    .sort((a, b) => a.connectedAt - b.connectedAt);
   const [open, setOpen] = useState(true);
   if (!list.length) return null;
   const paneCount = (c: ConnState) => Object.values(panes).filter((p) => p.connId === c.connId).length;

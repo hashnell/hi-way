@@ -47,6 +47,8 @@ export interface ConnState {
   reason?: string;
   /** ad-hoc profile for quick-connect connections (used for reconnect / save as session) */
   profile?: SessionProfile | null;
+  /** set for a local shell (PowerShell, cmd…) instead of an SSH connection */
+  local?: { shellId: string } | null;
   connectedAt: number;
 }
 

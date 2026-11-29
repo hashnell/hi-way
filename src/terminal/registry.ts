@@ -7,7 +7,8 @@ import { SearchAddon } from "@xterm/addon-search";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { type ITerminalOptions, Terminal } from "@xterm/xterm";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import { onTermExit, termClose, termOpen, termResize, termWrite } from "../api";
+import { localTermOpen, onTermExit, termClose, termOpen, termResize, termWrite } from "../api";
+import { confirmMultilinePaste } from "../dialogs/PasteConfirm";
 import { copyText, errMsg, readClipboard } from "../lib/util";
 import { getApp, sessionForConn, tabOfPane, useApp } from "../state/app";
 import { listPanes } from "../state/layout";
@@ -28,7 +29,15 @@ interface Inst {
   disposed: boolean;
   lastSent: { cols: number; rows: number } | null;
   resizeTimer: number | null;
+  /** Per-pane font zoom (Ctrl+wheel), in px on top of the configured size. Not persisted. */
+  fontDelta: number;
+  wheelAcc: number;
 }
+
+const MIN_FONT = 6;
+const MAX_FONT = 48;
+/** Wheel distance (px) per one font-size step: one notch of a typical mouse wheel. */
+const WHEEL_STEP = 100;
 
 const insts = new Map<string, Inst>();
 const byTermId = new Map<string, string>();
@@ -46,8 +55,10 @@ function effectiveOptions(paneId: string): ITerminalOptions {
   const pane = getApp().panes[paneId];
   const sess = pane ? sessionForConn(pane.connId) : null;
   const t = sess?.term ?? {};
+  const base = t.fontSize || st.fontSize;
+  const delta = insts.get(paneId)?.fontDelta ?? 0;
   return {
-    fontSize: t.fontSize || st.fontSize,
+    fontSize: Math.max(MIN_FONT, Math.min(MAX_FONT, base + delta)),
     fontFamily: t.fontFamily || st.fontFamily,
     theme: getTheme(t.theme || st.theme).theme,
     scrollback: t.scrollback || st.scrollback,
@@ -57,6 +68,51 @@ function effectiveOptions(paneId: string): ITerminalOptions {
 
 export function themeBackground(paneId: string): string {
   return (effectiveOptions(paneId).theme?.background as string) ?? "#000";
+}
+
+/**
+ * Opens a link from terminal output (server-controlled) in the system browser — http(s) only.
+ * Used for plain URLs and OSC 8 hyperlinks alike: without a linkHandler, xterm opens OSC 8 links
+ * with window.open(), i.e. inside an app-owned popup webview that a server could use to show
+ * a convincing fake Hi-Way login page.
+ */
+function openTerminalLink(ev: MouseEvent, uri: string) {
+  ev.preventDefault();
+  let url: URL;
+  try {
+    url = new URL(uri);
+  } catch {
+    return; // not a URL
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") return;
+  // hand over the parsed, normalized form — the exact string that was checked
+  openUrl(url.href).catch((e) => toast.error("Could not open link", e));
+}
+
+/**
+ * Clipboard / snippet text made safe to send as *input*: C0 and C1 control characters are
+ * removed, except tab, CR and LF. Above all ESC: clipboard text containing "\x1b[201~" ends the
+ * shell's bracketed paste early, and the shell then runs the rest as if typed, Enter included.
+ * Any web page can put such text in the clipboard when you copy from it. (xterm.js passes it
+ * through as is; this matches xterm's allowPasteControls=false.)
+ */
+export function sanitizePaste(text: string): string {
+  // eslint-disable-next-line no-control-regex
+  return text.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g, "");
+}
+
+/** Pastes clipboard text into a pane: sanitized, and confirmed first if the shell would run its lines at once. */
+async function pasteClipboardText(paneId: string, raw: string) {
+  const inst = insts.get(paneId);
+  if (!inst) return;
+  const text = sanitizePaste(raw);
+  if (!text) return;
+  if (getSettings().confirmMultilinePaste && /[\r\n]/.test(text) && !inst.term.modes.bracketedPasteMode) {
+    const ok = await confirmMultilinePaste(text);
+    if (!ok || inst.disposed) return;
+  }
+  inst.term.paste(text); // brackets it when the shell asked for that; goes through onData → sendInput
+  inst.term.focus();
 }
 
 function create(paneId: string): Inst {
@@ -69,17 +125,13 @@ function create(paneId: string): Inst {
     macOptionIsMeta: true,
     rightClickSelectsWord: false,
     drawBoldTextInBrightColors: true,
+    linkHandler: { activate: openTerminalLink, allowNonHttpProtocols: false },
   });
   const fit = new FitAddon();
   const search = new SearchAddon({ highlightLimit: 2000 });
   term.loadAddon(fit);
   term.loadAddon(search);
-  term.loadAddon(
-    new WebLinksAddon((ev, uri) => {
-      ev.preventDefault();
-      openUrl(uri).catch((e) => toast.error("Could not open link", e));
-    }),
-  );
+  term.loadAddon(new WebLinksAddon(openTerminalLink));
   const inst: Inst = {
     paneId,
     term,
@@ -93,6 +145,8 @@ function create(paneId: string): Inst {
     disposed: false,
     lastSent: null,
     resizeTimer: null,
+    fontDelta: 0,
+    wheelAcc: 0,
   };
 
   term.onData((d) => sendInput(paneId, d));
@@ -123,6 +177,35 @@ function create(paneId: string): Inst {
     return false;
   });
   host.addEventListener("focusin", () => getApp().focusPane(paneId));
+  // The browser's own paste (Shift+Insert, Ctrl+V, …) must take the same checked path as ours:
+  // xterm would send it unfiltered. Capture phase on the host runs before xterm's listeners.
+  host.addEventListener(
+    "paste",
+    (ev) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      void pasteClipboardText(paneId, ev.clipboardData?.getData("text/plain") ?? "");
+    },
+    { capture: true },
+  );
+  // Ctrl+wheel over the pane zooms its font. Capture phase so xterm never sees it as a scroll.
+  host.addEventListener(
+    "wheel",
+    (ev) => {
+      if (!ev.ctrlKey) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      const px = ev.deltaMode === WheelEvent.DOM_DELTA_LINE ? ev.deltaY * 33 : ev.deltaMode === WheelEvent.DOM_DELTA_PAGE ? ev.deltaY * WHEEL_STEP : ev.deltaY;
+      // accumulate so high-resolution wheels / touchpads don't jump many sizes per gesture
+      if (Math.sign(px) !== Math.sign(inst.wheelAcc)) inst.wheelAcc = 0;
+      inst.wheelAcc += px;
+      const steps = Math.trunc(inst.wheelAcc / WHEEL_STEP) || (Math.abs(px) >= WHEEL_STEP / 2 ? Math.sign(px) : 0);
+      if (!steps) return;
+      inst.wheelAcc = 0;
+      zoomFont(paneId, -steps); // wheel up (negative deltaY) → bigger
+    },
+    { capture: true, passive: false },
+  );
 
   insts.set(paneId, inst);
   return inst;
@@ -157,9 +240,11 @@ function start(inst: Inst) {
   const { cols, rows } = inst.term;
   getApp().setPaneStatus(inst.paneId, "opening");
   const myGen = pane.gen;
-  termOpen(pane.connId, cols, rows, (bytes) => {
+  const onData = (bytes: Uint8Array) => {
     if (!inst.disposed) inst.term.write(bytes);
-  }, pane.runStartup)
+  };
+  const local = getApp().connections[pane.connId]?.local;
+  (local ? localTermOpen(local.shellId, cols, rows, onData) : termOpen(pane.connId, cols, rows, onData, pane.runStartup))
     .then((termId) => {
       if (inst.disposed || inst.gen !== myGen) {
         termClose(termId).catch(() => {});
@@ -215,7 +300,8 @@ function handleExit(paneId: string, exitStatus: number | null) {
     getApp().setPaneStatus(paneId, "exited", exitStatus == null ? undefined : `exit status ${exitStatus}`);
   }
   const code = exitStatus == null ? "" : ` (exit ${exitStatus})`;
-  inst.term.write(`\r\n\x1b[90m[session ended${code} — press Enter to reconnect / R to reopen]\x1b[0m\r\n`);
+  const hint = pane && getApp().connections[pane.connId]?.local ? "press Enter to start a new shell" : "press Enter to reconnect / R to reopen";
+  inst.term.write(`\r\n\x1b[90m[session ended${code} — ${hint}]\x1b[0m\r\n`);
 }
 
 export function dispose(paneId: string) {
@@ -309,8 +395,26 @@ export async function pasteInto(paneId: string) {
     toast.error("Clipboard read is not permitted", "Use the terminal's native paste (Shift+Insert) instead.");
     return;
   }
-  if (text) inst.term.paste(text); // honors bracketed paste; goes through onData → sendInput
+  await pasteClipboardText(paneId, text);
   inst.term.focus();
+}
+
+/**
+ * Pastes text into a pane as if from the clipboard (bracketed when the shell asked for it,
+ * honoring broadcast mode), optionally pressing Enter afterwards. False if the shell isn't open.
+ */
+export function pasteText(paneId: string, text: string, run = false): boolean {
+  const inst = insts.get(paneId);
+  if (!inst?.termId || getApp().panes[paneId]?.status !== "open") return false;
+  const safe = sanitizePaste(text);
+  if (safe) inst.term.paste(safe);
+  // Enter outside the paste brackets, so the shell runs it instead of inserting a newline
+  if (run) sendInput(paneId, "\r");
+  return true;
+}
+
+export function getSelection(paneId: string): string {
+  return insts.get(paneId)?.term.getSelection() ?? "";
 }
 
 export function clearTerm(paneId: string) {
@@ -323,6 +427,20 @@ export function selectAll(paneId: string) {
 
 export function hasSelection(paneId: string) {
   return !!insts.get(paneId)?.term.hasSelection();
+}
+
+/** Changes one pane's font size by `steps` px (clamped), keeping the configured size as the base. */
+export function zoomFont(paneId: string, steps: number) {
+  const inst = insts.get(paneId);
+  if (!inst) return;
+  const before = inst.term.options.fontSize;
+  inst.fontDelta += steps;
+  const size = effectiveOptions(paneId).fontSize!;
+  // don't let the delta run away past the clamp, so zooming back responds immediately
+  inst.fontDelta -= before === size && steps !== 0 ? steps : 0;
+  if (size === before) return;
+  inst.term.options.fontSize = size;
+  fitNow(inst);
 }
 
 function applyOptionsAll() {

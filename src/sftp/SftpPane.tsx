@@ -1,9 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import {
+  editTempCleanup,
+  editTempFile,
+  localMtime,
+  openInEditor,
   type FileEntry,
   localDrives,
   localHome,
+  localDeletePermanent,
   localList,
   localMkdir,
   localRemove,
@@ -17,12 +22,15 @@ import {
   sftpRemove,
   sftpRename,
 } from "../api";
+import { type BookmarkContext, bookmarkFromCurrent, editBookmark, openBookmarkManager } from "../dialogs/BookmarkDialogs";
 import { confirmDialog, promptDialog } from "../dialogs/Modal";
-import { copyText, errMsg, isTauri } from "../lib/util";
+import { Icon } from "../components/Icon";
+import { cls, copyText, errMsg, formatBytes, isTauri } from "../lib/util";
 import { useApp } from "../state/app";
-import { type MenuItem, toast } from "../state/ui";
+import { type Bookmark, getBookmarks, groupBookmarks } from "../state/bookmarks";
+import { type MenuItem, showMenu, toast } from "../state/ui";
 import { FileList, type FilesDragData } from "./FileList";
-import { baseName, localJoin, localParent, permsToOctal, posixJoin, posixParent } from "./paths";
+import { applySteps, baseName, crumbs, localJoin, localParent, pathSteps, permsToOctal, posixJoin, posixParent, safeLocalName } from "./paths";
 import { TransferPanel } from "./TransferPanel";
 import { cancelAllForPane, enqueueTransfer } from "./transfers";
 import { useBrowser } from "./useBrowser";
@@ -164,29 +172,68 @@ export function SftpPane({ paneId, connId, gen }: { paneId: string; connId: stri
     });
   }
 
-  async function download(entries: FileEntry[], destDir?: string) {
+  /** Asks before a move: the originals are deleted once each copy has finished. */
+  function confirmMove(entries: FileEntry[], dir: "up" | "down") {
+    const what = entries.length === 1 ? <code>{entries[0].name}</code> : <>{entries.length} items</>;
+    const hasDir = entries.some((e) => e.isDir);
+    return confirmDialog({
+      title: dir === "down" ? "Move to local folder?" : "Move to server?",
+      message:
+        dir === "down" ? (
+          <>
+            Download {what}, then <strong>permanently delete</strong> {entries.length === 1 ? "it" : "them"} from the server once each download
+            has succeeded. This cannot be undone.
+            {hasDir && <> Symlinked folders inside a folder are not downloaded, but are deleted with it.</>}
+          </>
+        ) : (
+          <>
+            Upload {what}, then <strong>permanently delete</strong> the local {entries.length === 1 ? "copy" : "copies"} (not to the Recycle
+            Bin) once each upload has succeeded. This cannot be undone.
+            {hasDir && <> Symlinked folders inside a folder are not uploaded, but are deleted with it.</>}
+          </>
+        ),
+      confirmLabel: "Move",
+      danger: true,
+    });
+  }
+
+  async function download(entries: FileEntry[], destDir?: string, move = false) {
     const sid = sftpId;
     const dir = destDir ?? localRef.current.path;
     if (!sid || !dir || !entries.length) return;
-    const existing = dir === localRef.current.path ? localRef.current.entries : [];
-    if (!(await confirmOverwrite(entries.map((e) => e.name), existing, "the local folder"))) return;
+    if (move && !(await confirmMove(entries, "down"))) return;
+    // Remote names come from the server: never let one become a path (..\, C:\, \\host\…).
+    const items: { e: FileEntry; local: string }[] = [];
     for (const e of entries) {
+      const local = safeLocalName(e.name);
+      if (local == null) toast.error("Download refused", `The server sent an unsafe file name: ${JSON.stringify(e.name)}`);
+      else items.push({ e, local });
+    }
+    if (!items.length) return;
+    const existing = dir === localRef.current.path ? localRef.current.entries : [];
+    if (!(await confirmOverwrite(items.map((i) => i.local), existing, "the local folder"))) return;
+    for (const { e, local } of items) {
       enqueueTransfer(
-        { paneId, sftpId: sid, dir: "down", name: e.name, src: e.path, dst: localJoin(dir, e.name) },
+        { paneId, sftpId: sid, dir: "down", name: e.name, src: e.path, dst: localJoin(dir, local) },
         () => {
           if (localRef.current.path === dir) void localRef.current.refresh();
+          if (!move) return;
+          sftpRemove(sid, e.path, e.isDir)
+            .catch((err) => toast.error(`Downloaded ${e.name}, but could not delete it from the server`, err))
+            .finally(() => void remoteRef.current.refresh());
         },
       );
     }
   }
 
-  async function upload(entries: FileEntry[], destDir?: string) {
+  async function upload(entries: FileEntry[], destDir?: string, move = false) {
     const sid = sftpId;
     const dir = destDir ?? remoteRef.current.path;
     if (!sid || !dir || !entries.length) {
       if (!sid) toast.warn("SFTP is not connected");
       return;
     }
+    if (move && !(await confirmMove(entries, "up"))) return;
     const existing = dir === remoteRef.current.path ? remoteRef.current.entries : [];
     if (!(await confirmOverwrite(entries.map((e) => e.name), existing, "the remote folder"))) return;
     for (const e of entries) {
@@ -194,6 +241,10 @@ export function SftpPane({ paneId, connId, gen }: { paneId: string; connId: stri
         { paneId, sftpId: sid, dir: "up", name: e.name, src: e.path, dst: posixJoin(dir, e.name) },
         () => {
           if (remoteRef.current.path === dir) void remoteRef.current.refresh();
+          if (!move) return;
+          localDeletePermanent(e.path)
+            .catch((err) => toast.error(`Uploaded ${e.name}, but could not delete the local copy`, err))
+            .finally(() => void localRef.current.refresh());
         },
       );
     }
@@ -203,6 +254,110 @@ export function SftpPane({ paneId, connId, gen }: { paneId: string; connId: stri
     if (data.side === "remote") void download(data.entries, destDir);
     else void upload(data.entries, destDir);
   };
+
+  // ── open in Notepad (double-click / Enter) ──
+  // Local files open directly. Remote files are downloaded to a private temp folder and
+  // opened; every save is uploaded back (like WinSCP's edit). Temp copies are removed when
+  // the pane closes.
+
+  interface EditSession {
+    name: string;
+    remote: string;
+    local: string;
+    mtime: number | null;
+    busy: boolean;
+  }
+  const edits = useRef(new Map<string, EditSession>());
+  const sftpIdRef = useRef(sftpId);
+  sftpIdRef.current = sftpId;
+  const BIG = 20 * 1024 * 1024;
+
+  async function confirmBig(e: FileEntry) {
+    if (e.size <= BIG) return true;
+    return confirmDialog({
+      title: "Open a large file?",
+      message: (
+        <>
+          <code>{e.name}</code> is {formatBytes(e.size)}. Notepad may be slow with files this big. Open it anyway?
+        </>
+      ),
+      confirmLabel: "Open",
+    });
+  }
+
+  async function editLocal(e: FileEntry) {
+    if (!(await confirmBig(e))) return;
+    openInEditor(e.path).catch((err) => toast.error(`Could not open ${e.name}`, err));
+  }
+
+  async function editRemote(e: FileEntry) {
+    const sid = sftpId;
+    if (!sid) return toast.warn("SFTP is not connected");
+    const open = edits.current.get(e.path);
+    if (open) {
+      openInEditor(open.local).catch((err) => toast.error(`Could not open ${e.name}`, err));
+      return;
+    }
+    if (!(await confirmBig(e))) return;
+    let local: string;
+    try {
+      local = await editTempFile(e.name);
+    } catch (err) {
+      return toast.error(`Could not open ${e.name}`, err);
+    }
+    const ed: EditSession = { name: e.name, remote: e.path, local, mtime: null, busy: true };
+    edits.current.set(e.path, ed);
+    enqueueTransfer(
+      { paneId, sftpId: sid, dir: "down", name: e.name, src: e.path, dst: local },
+      () => {
+        void localMtime(local).then((m) => {
+          ed.mtime = m;
+          ed.busy = false;
+          return openInEditor(local)
+            .then(() => toast.info(`Editing ${e.name} in Notepad`, "Each save is uploaded back to the server."))
+            .catch((err) => toast.error(`Could not open ${e.name}`, err));
+        });
+      },
+      () => {
+        edits.current.delete(e.path);
+        void editTempCleanup(local).catch(() => {});
+      },
+    );
+  }
+
+  // watch the temp copies; upload each save back to the server
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      for (const ed of edits.current.values()) {
+        if (ed.busy) continue;
+        const sid = sftpIdRef.current;
+        if (!sid) continue; // reconnecting: catch up once SFTP is back
+        void localMtime(ed.local).then((m) => {
+          if (m == null || m === ed.mtime || ed.busy) return;
+          ed.busy = true;
+          enqueueTransfer(
+            { paneId, sftpId: sid, dir: "up", name: ed.name, src: ed.local, dst: ed.remote },
+            () => {
+              ed.mtime = m;
+              ed.busy = false;
+              toast.success(`Saved ${ed.name} to the server`);
+              if (posixParent(ed.remote) === remoteRef.current.path) void remoteRef.current.refresh();
+            },
+            () => {
+              ed.mtime = m; // don't retry until the next save
+              ed.busy = false;
+            },
+          );
+        });
+      }
+    }, 1500);
+    const list = edits.current;
+    return () => {
+      window.clearInterval(timer);
+      for (const ed of list.values()) void editTempCleanup(ed.local).catch(() => {});
+      list.clear();
+    };
+  }, [paneId]);
 
   // ── remote file operations ──
 
@@ -293,7 +448,9 @@ export function SftpPane({ paneId, connId, gen }: { paneId: string; connId: stri
   };
 
   const remoteMenu = (sel: FileEntry[]): MenuItem[] => [
-    { label: sel.length > 1 ? `Download ${sel.length} items` : "Download", disabled: !sel.length || !local.path, onClick: () => void download(sel) },
+    { label: "Edit in Notepad", shortcut: "Enter", disabled: sel.length !== 1 || sel[0].isDir, onClick: () => void editRemote(sel[0]) },
+    { label: sel.length > 1 ? `Download ${sel.length} items` : "Download", shortcut: "F5", disabled: !sel.length || !local.path, onClick: () => void download(sel) },
+    { label: "Move to local folder…", shortcut: "F6", disabled: !sel.length || !local.path, onClick: () => void download(sel, undefined, true) },
     { separator: true },
     { label: "Rename…", shortcut: "F2", disabled: sel.length !== 1, onClick: () => void remoteRename(sel[0]) },
     { label: "Permissions (chmod)…", disabled: !sel.length, onClick: () => void remoteChmod(sel) },
@@ -301,7 +458,7 @@ export function SftpPane({ paneId, connId, gen }: { paneId: string; connId: stri
     { separator: true },
     { label: "New folder…", disabled: !remote.path, onClick: () => void remoteMkdir() },
     { label: sel.length ? "Copy path" : "Copy current path", onClick: () => copyPaths(sel, remote.path) },
-    { label: "Refresh", shortcut: "F5", onClick: () => void remote.refresh() },
+    { label: "Refresh", shortcut: "Ctrl+R", onClick: () => void remote.refresh() },
   ];
 
   // ── local file operations ──
@@ -358,7 +515,9 @@ export function SftpPane({ paneId, connId, gen }: { paneId: string; connId: stri
   }
 
   const localMenu = (sel: FileEntry[]): MenuItem[] => [
-    { label: sel.length > 1 ? `Upload ${sel.length} items` : "Upload", disabled: !sel.length || !sftpId, onClick: () => void upload(sel) },
+    { label: "Edit in Notepad", shortcut: "Enter", disabled: sel.length !== 1 || sel[0].isDir, onClick: () => void editLocal(sel[0]) },
+    { label: sel.length > 1 ? `Upload ${sel.length} items` : "Upload", shortcut: "F5", disabled: !sel.length || !sftpId, onClick: () => void upload(sel) },
+    { label: "Move to server…", shortcut: "F6", disabled: !sel.length || !sftpId, onClick: () => void upload(sel, undefined, true) },
     { separator: true },
     { label: "Rename…", shortcut: "F2", disabled: sel.length !== 1, onClick: () => void localRenameEntry(sel[0]) },
     { label: "Move to Recycle Bin…", shortcut: "Del", danger: true, disabled: !sel.length, onClick: () => void localDelete(sel) },
@@ -370,11 +529,230 @@ export function SftpPane({ paneId, connId, gen }: { paneId: string; connId: stri
       disabled: sel.length > 1,
       onClick: () => revealItemInDir(sel[0]?.path ?? local.path).catch((e) => toast.error("Could not open file manager", e)),
     },
-    { label: "Refresh", shortcut: "F5", onClick: () => void local.refresh() },
+    { label: "Refresh", shortcut: "Ctrl+R", onClick: () => void local.refresh() },
   ];
 
+  // ── synchronized browsing (WinSCP Ctrl+Shift+B) ──
+  // While on, a folder change on one side is repeated on the other side as the same relative
+  // step (into "foo" / up / …). A missing folder can be created; declining turns sync off.
+
+  type Side = "local" | "remote";
+  const [syncOn, setSyncOn] = useState(false);
+  const sync = useRef({
+    on: false,
+    /** the last pair of folders known to correspond; every step is mapped from this pair */
+    anchor: { local: "", remote: "" } as Record<Side, string>,
+    /** a path change we caused ourselves (sync or bookmark): don't mirror it back */
+    ignore: { local: null, remote: null } as Record<Side, string | null>,
+    seq: 0,
+  });
+
+  const stopSync = (reason?: string) => {
+    const st = sync.current;
+    if (!st.on) return;
+    st.on = false;
+    st.seq++;
+    setSyncOn(false);
+    toast.info("Synchronized browsing is off", reason);
+  };
+
+  const toggleSync = () => {
+    const st = sync.current;
+    if (st.on) return stopSync();
+    if (!localRef.current.path || !remoteRef.current.path || !sftpId) {
+      toast.warn("Open a folder on both sides first");
+      return;
+    }
+    st.on = true;
+    st.anchor = { local: localRef.current.path, remote: remoteRef.current.path };
+    setSyncOn(true);
+    toast.success("Synchronized browsing is on", "Changing folder on one side changes the other side too.");
+  };
+
+  /** Navigates `side` to `path`, marking it as ours so it isn't mirrored back. */
+  async function navigateQuietly(side: Side, path: string) {
+    const st = sync.current;
+    const b = side === "local" ? localRef.current : remoteRef.current;
+    if (b.path === path) return true;
+    st.ignore[side] = path;
+    const ok = await b.navigate(path);
+    if (!ok && st.ignore[side] === path) st.ignore[side] = null;
+    return ok;
+  }
+
+  async function remoteMkdirP(path: string) {
+    const sid = sftpId;
+    if (!sid) throw "SFTP is not connected";
+    const parts = crumbs(path, false).slice(1);
+    for (let i = 0; i < parts.length; i++) {
+      try {
+        await sftpMkdir(sid, parts[i].path);
+      } catch (e) {
+        if (i === parts.length - 1) throw e; // parents may already exist
+      }
+    }
+  }
+
+  async function mirror(from: Side, next: string) {
+    const st = sync.current;
+    const my = ++st.seq;
+    const to: Side = from === "local" ? "remote" : "local";
+    const toLocal = to === "local";
+    // map from the anchor pair, not from the previous step: a step still waiting (or
+    // abandoned) when the user clicks on can't leave the two sides out of step
+    const steps = pathSteps(st.anchor[from], next, from === "local");
+    const target = steps && st.anchor[to] ? applySteps(st.anchor[to], steps, toLocal) : null;
+    if (!target) return stopSync(`Can't follow ${next} on the ${toLocal ? "local" : "remote"} side.`);
+    const setAnchor = () => {
+      st.anchor = { [from]: next, [to]: target } as Record<Side, string>;
+    };
+    if (target === (toLocal ? localRef.current : remoteRef.current).path) return setAnchor();
+    if (!toLocal && !sftpId) return stopSync("SFTP is not connected.");
+
+    let exists = true;
+    let why = "";
+    try {
+      await (toLocal ? localList(target) : sftpList(sftpId!, target));
+    } catch (e) {
+      exists = false;
+      why = errMsg(e);
+    }
+    if (my !== st.seq || !st.on) return;
+    if (!exists) {
+      const create = await confirmDialog({
+        title: "Folder not found",
+        message: (
+          <>
+            <code>{target}</code> doesn't exist {toLocal ? "on this PC" : "on the server"}
+            {why && <span className="muted"> ({why})</span>}. Create it and keep browsing in sync?
+            <div className="hint">Choosing “Stop syncing” turns synchronized browsing off.</div>
+          </>
+        ),
+        confirmLabel: "Create folder",
+        cancelLabel: "Stop syncing",
+      });
+      if (my !== st.seq || !st.on) return;
+      if (!create) return stopSync();
+      try {
+        await (toLocal ? localMkdir(target) : remoteMkdirP(target));
+      } catch (e) {
+        toast.error("Could not create the folder", e);
+        return stopSync();
+      }
+    }
+    if (!(await navigateQuietly(to, target))) return stopSync(`Could not open ${target}.`);
+    if (my === st.seq) setAnchor();
+  }
+
+  // watch both sides' folder changes
+  const onPathChange = (side: Side, path: string) => {
+    const st = sync.current;
+    if (st.ignore[side] === path) {
+      st.ignore[side] = null;
+      return;
+    }
+    if (!st.on || !path || path === st.anchor[side]) return;
+    void mirror(side, path);
+  };
+  useEffect(() => onPathChange("local", local.path), [local.path]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => onPathChange("remote", remote.path), [remote.path]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // a lost / reopened SFTP session can't be followed
+  useEffect(() => {
+    if (!sftpId) stopSync();
+  }, [sftpId]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const syncButton = (
+    <button
+      className={cls("icon-btn", syncOn && "icon-btn--on")}
+      title={syncOn ? "Synchronized browsing is ON — click to turn off (Ctrl+Shift+B)" : "Synchronize browsing (Ctrl+Shift+B)"}
+      aria-pressed={syncOn}
+      onClick={toggleSync}
+    >
+      <Icon name="link" size={14} />
+    </button>
+  );
+
+  // ── bookmarks (global, Ctrl+O like WinSCP's location profiles) ──
+
+  async function goBookmark(b: Bookmark) {
+    const jobs: Promise<void>[] = [];
+    if (b.local)
+      jobs.push(
+        navigateQuietly("local", b.local).then((ok) => {
+          if (ok) sync.current.anchor.local = b.local;
+          if (!ok) toast.error(`Bookmark “${b.name}”: local folder not found`, b.local);
+        }),
+      );
+    if (b.remote) {
+      if (!sftpId) toast.warn(`Bookmark “${b.name}”: SFTP is not connected`);
+      else
+        jobs.push(
+          navigateQuietly("remote", b.remote).then((ok) => {
+            if (ok) sync.current.anchor.remote = b.remote;
+            if (!ok) toast.error(`Bookmark “${b.name}”: remote folder not found`, b.remote);
+          }),
+        );
+    }
+    await Promise.all(jobs);
+  }
+
+  const bookmarkCtx = (): BookmarkContext => ({
+    localPath: localRef.current.path,
+    remotePath: remoteRef.current.path,
+    go: (b) => void goBookmark(b),
+  });
+
+  const bookmarksMenu = (el: HTMLElement) => {
+    const r = el.getBoundingClientRect();
+    const items: MenuItem[] = [];
+    for (const { group, items: bms } of groupBookmarks(getBookmarks().bookmarks)) {
+      if (group) items.push({ header: true, label: group });
+      for (const b of bms) items.push({ label: b.name, onClick: () => void goBookmark(b) });
+    }
+    if (items.length) items.push({ separator: true });
+    items.push(
+      {
+        label: "Bookmark this location…",
+        disabled: !local.path && !remote.path,
+        onClick: () => {
+          const ctx = bookmarkCtx();
+          void editBookmark(bookmarkFromCurrent(ctx), ctx);
+        },
+      },
+      { label: "Manage bookmarks…", shortcut: "Ctrl+O", onClick: () => openBookmarkManager(bookmarkCtx()) },
+    );
+    showMenu({ clientX: r.left, clientY: r.bottom + 2 }, items);
+  };
+
   return (
-    <div className="sftp">
+    <div
+      className="sftp"
+      onKeyDown={(e) => {
+        if (e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey && e.code === "KeyB") {
+          e.preventDefault();
+          e.stopPropagation();
+          toggleSync();
+          return;
+        }
+        if (!e.ctrlKey || e.shiftKey || e.altKey || e.metaKey) return;
+        if (e.key.toLowerCase() === "o") {
+          e.preventDefault();
+          e.stopPropagation();
+          openBookmarkManager(bookmarkCtx());
+        } else if (e.code === "BracketLeft" || e.code === "BracketRight") {
+          // WinSCP-style: Ctrl+[ copies the local folder, Ctrl+] the remote folder
+          e.preventDefault();
+          e.stopPropagation();
+          const isLocal = e.code === "BracketLeft";
+          const path = isLocal ? local.path : remote.path;
+          if (!path) return void toast.warn(`No ${isLocal ? "local" : "remote"} folder to copy`);
+          void copyText(path).then((ok) =>
+            ok ? toast.success(`${isLocal ? "Local" : "Remote"} path copied`, path) : toast.error("Clipboard unavailable"),
+          );
+        }
+      }}
+    >
       <div className="sftp-panes">
         <FileList
           side="local"
@@ -384,7 +762,7 @@ export function SftpPane({ paneId, connId, gen }: { paneId: string; connId: stri
           parentOf={localParent}
           drives={drives}
           onHome={() => localHomeDir && void local.navigate(localHomeDir)}
-          onOpenFile={(e) => void upload([e])}
+          onOpenFile={(e) => void editLocal(e)}
           onDropFiles={onDropFiles}
           menuFor={localMenu}
           onDelete={(sel) => void localDelete(sel)}
@@ -392,6 +770,8 @@ export function SftpPane({ paneId, connId, gen }: { paneId: string; connId: stri
           onMkdir={() => void localNewFolder()}
           transferLabel="Upload"
           onTransfer={(sel) => void upload(sel)}
+          onMove={(sel) => void upload(sel, undefined, true)}
+          tools={syncButton}
         />
         <div className="sftp-gutter" />
         <div className="sftp-remote">
@@ -414,7 +794,7 @@ export function SftpPane({ paneId, connId, gen }: { paneId: string; connId: stri
             browser={remote}
             parentOf={posixParent}
             onHome={() => void remote.navigate(remoteHome)}
-            onOpenFile={(e) => void download([e])}
+            onOpenFile={(e) => void editRemote(e)}
             onDropFiles={onDropFiles}
             menuFor={remoteMenu}
             onDelete={(sel) => void remoteDelete(sel)}
@@ -422,7 +802,16 @@ export function SftpPane({ paneId, connId, gen }: { paneId: string; connId: stri
             onMkdir={() => void remoteMkdir()}
             transferLabel="Download"
             onTransfer={(sel) => void download(sel)}
+            onMove={(sel) => void download(sel, undefined, true)}
             dropAttr={{ "data-sftp-remote": paneId }}
+            tools={
+              <>
+                {syncButton}
+                <button className="icon-btn" title="Bookmarks (Ctrl+O)" onClick={(e) => bookmarksMenu(e.currentTarget)}>
+                  <Icon name="bookmark" size={14} />
+                </button>
+              </>
+            }
           />
         </div>
       </div>

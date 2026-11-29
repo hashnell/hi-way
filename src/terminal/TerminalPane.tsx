@@ -13,6 +13,7 @@ import {
   fit,
   focusTerm,
   getInst,
+  getSelection,
   hasSelection,
   pasteInto,
   reopen,
@@ -20,6 +21,7 @@ import {
   themeBackground,
 } from "./registry";
 import { openForwardManager } from "../dialogs/ForwardManager";
+import { editSnippet, openSnippetManager } from "../dialogs/SnippetDialogs";
 
 export function TerminalPane({ paneId, focused, visible }: { paneId: string; focused: boolean; visible: boolean }) {
   const ref = useRef<HTMLDivElement>(null);
@@ -68,17 +70,24 @@ export function TerminalPane({ paneId, focused, visible }: { paneId: string; foc
       return;
     }
     const live = conn?.status === "connected";
+    const ssh = live && !conn?.local;
     showMenu(e, [
       { label: "Copy", shortcut: "Ctrl+Shift+C", disabled: !hasSelection(paneId), onClick: () => void copySelection(paneId) },
       { label: "Paste", shortcut: "Ctrl+Shift+V", onClick: () => void pasteInto(paneId) },
+      { label: "Snippets…", shortcut: "Ctrl+Shift+S", onClick: () => openSnippetManager() },
+      ...(hasSelection(paneId) ? [{ label: "Save selection as snippet…", onClick: () => void editSnippet({ body: getSelection(paneId) }) }] : []),
       { label: "Select all", onClick: () => selectAll(paneId) },
       { label: "Clear scrollback", onClick: () => clearTerm(paneId) },
       { label: "Find…", shortcut: "Ctrl+Shift+F", onClick: () => getApp().setSearchOpen(paneId, true) },
       { separator: true },
       { label: "Split side by side", shortcut: "Prefix %", disabled: !live, onClick: () => getApp().splitFocused("row", "terminal", paneId) },
       { label: "Split stacked", shortcut: 'Prefix "', disabled: !live, onClick: () => getApp().splitFocused("col", "terminal", paneId) },
-      { label: "Open SFTP here", shortcut: "Prefix f", disabled: !live, onClick: () => openSftp({ paneId }) },
-      { label: "Port forwarding…", disabled: !live, onClick: () => openForwardManager(pane.connId) },
+      ...(conn?.local
+        ? []
+        : [
+            { label: "Open SFTP here", shortcut: "Prefix f", disabled: !ssh, onClick: () => openSftp({ paneId }) },
+            { label: "Port forwarding…", disabled: !ssh, onClick: () => openForwardManager(pane.connId) },
+          ]),
       { separator: true },
       { label: "Zoom pane", shortcut: "Prefix z", onClick: () => getApp().toggleZoom() },
       pane.status === "open"

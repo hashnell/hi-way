@@ -57,7 +57,7 @@ export function ContextMenu() {
 
   if (!menu) return null;
   const items = menu.items;
-  const selectable = items.map((it, i) => (!it.separator && !it.disabled ? i : -1)).filter((i) => i >= 0);
+  const selectable = items.map((it, i) => (!it.separator && !it.header && !it.disabled ? i : -1)).filter((i) => i >= 0);
 
   return (
     <div
@@ -93,6 +93,10 @@ export function ContextMenu() {
         {items.map((it, i) =>
           it.separator ? (
             <div key={i} className="ctx-sep" />
+          ) : it.header ? (
+            <div key={i} className="ctx-header">
+              {it.label}
+            </div>
           ) : (
             <button
               key={i}

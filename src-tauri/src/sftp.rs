@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -145,6 +145,79 @@ fn join_posix(dir: &str, name: &str) -> String {
     } else {
         format!("{dir}/{name}")
     }
+}
+
+/// Windows device names: reserved with any extension ("CON.txt") in every directory.
+const RESERVED_NAMES: &[&str] = &[
+    "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "COM0", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6",
+    "COM7", "COM8", "COM9", "COM¹", "COM²", "COM³", "LPT0", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6",
+    "LPT7", "LPT8", "LPT9", "LPT¹", "LPT²", "LPT³",
+];
+
+/// Maximum directory depth of a recursive download (a malicious server can fake endless trees).
+const MAX_DOWNLOAD_DEPTH: usize = 256;
+/// Maximum number of files + folders in one recursive download. A server can also fake an
+/// endlessly *wide* tree (e.g. claim every symlink is a directory); without a cap, planning it
+/// would never finish and eat memory.
+const MAX_DOWNLOAD_ENTRIES: usize = 1_000_000;
+
+/// Invisible characters that reorder how a name is *displayed*: with U+202E (RIGHT-TO-LEFT
+/// OVERRIDE), `invoice\u{202E}fdp.exe` shows as `invoiceexe.pdf` in Explorer. A server must not
+/// be able to plant a disguised executable in the download folder.
+fn is_bidi_control(c: char) -> bool {
+    matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
+/// Turns a file name sent by the SFTP server into exactly one harmless local path component.
+///
+/// The name comes from the (possibly malicious or compromised) server. Joined onto a local
+/// path unchecked, names like `..\..\AppData\…\Startup\x.cmd`, `C:\x`, `\\host\share\x` or
+/// `file:stream` would escape the download folder (arbitrary file write → code execution).
+/// Characters Windows does not allow are replaced with `_` (as WinSCP / FileZilla do), so
+/// ordinary Linux names like `backup 10:30.tar` still download. Names that can never be a
+/// legitimate single POSIX file name are refused outright.
+/// Keep in sync with `safeLocalName` in src/sftp/paths.ts.
+pub(crate) fn safe_local_name(name: &str) -> Result<String, String> {
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\0') {
+        return Err(format!("the server sent an unsafe file name {name:?} — transfer refused"));
+    }
+    let mut out: String = name
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '\\' | '|' | '?' | '*' => '_',
+            c if c.is_control() || is_bidi_control(c) => '_',
+            c => c,
+        })
+        .collect();
+    // Windows silently drops trailing dots and spaces ("x." is "x", "..." is "").
+    let keep = out.trim_end_matches(['.', ' ']).len();
+    let dropped = out.len() - keep; // '.' and ' ' are one byte each
+    out.truncate(keep);
+    out.extend(std::iter::repeat_n('_', dropped));
+    let stem = out.split('.').next().unwrap_or("").trim_end_matches(' ');
+    if RESERVED_NAMES.iter().any(|r| r.eq_ignore_ascii_case(stem)) {
+        out.insert(0, '_');
+    }
+    // Belt and braces: the result must be one plain component on this platform.
+    let mut comps = Path::new(&out).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(c)), None) if c == std::ffi::OsStr::new(&out) => Ok(out),
+        _ => Err(format!("the server sent an unsafe file name {name:?} — transfer refused")),
+    }
+}
+
+/// Validates the local destination the UI asked to download to: an absolute path without
+/// `..` whose last component is already a safe name (see `safe_local_name`).
+fn check_local_target(p: &Path) -> Result<(), String> {
+    let bad = || format!("unsafe local destination {}", p.display());
+    if !p.is_absolute() || p.components().any(|c| matches!(c, Component::ParentDir | Component::CurDir)) {
+        return Err(bad());
+    }
+    let name = p.file_name().and_then(|n| n.to_str()).ok_or_else(bad)?;
+    if safe_local_name(name).map_err(|_| bad())? != name {
+        return Err(bad());
+    }
+    Ok(())
 }
 
 /// Last path component of a POSIX path (for progress display).
@@ -424,24 +497,40 @@ impl From<String> for CopyErr {
 
 /// Walk a remote tree. Symlinks to files are followed; symlinked directories inside the
 /// tree are skipped (avoids loops). The root itself is followed if it is a link.
-async fn plan_download(s: &SftpSession, remote: &str, local: &Path) -> Result<Plan<String, PathBuf>, String> {
+/// Every name the server returns is sanitized before it becomes part of a local path.
+/// Planning honours Cancel and is bounded (depth and entry count), since the tree is server data.
+async fn plan_download(
+    s: &SftpSession,
+    remote: &str,
+    local: &Path,
+    guard: &TransferGuard<'_>,
+) -> Result<Plan<String, PathBuf>, String> {
     let mut plan = Plan::new();
     let root = s.metadata(remote.to_string()).await.map_err(|e| format!("{remote}: {e}"))?;
     if !mode_is_dir(root.permissions) {
         plan.file(remote.to_string(), local.to_path_buf(), root.size.unwrap_or(0));
         return Ok(plan);
     }
-    let mut stack = vec![(remote.to_string(), local.to_path_buf())];
-    while let Some((rdir, ldir)) = stack.pop() {
+    let mut stack = vec![(remote.to_string(), local.to_path_buf(), 0usize)];
+    while let Some((rdir, ldir, depth)) = stack.pop() {
+        if guard.cancelled() {
+            return Err(CANCELLED.into());
+        }
+        if depth > MAX_DOWNLOAD_DEPTH {
+            return Err(format!("{rdir}: directory tree is deeper than {MAX_DOWNLOAD_DEPTH} levels"));
+        }
         plan.dirs.push(ldir.clone());
         let entries = s.read_dir(rdir.clone()).await.map_err(|e| format!("{rdir}: {e}"))?;
         for e in entries {
+            if plan.dirs.len() + plan.files.len() + stack.len() > MAX_DOWNLOAD_ENTRIES {
+                return Err(format!("{remote}: more than {MAX_DOWNLOAD_ENTRIES} files and folders — download it in parts"));
+            }
             let name = e.file_name();
             if name == "." || name == ".." {
                 continue;
             }
             let rpath = join_posix(&rdir, &name);
-            let lpath = ldir.join(&name);
+            let lpath = ldir.join(safe_local_name(&name).map_err(|e| format!("{rdir}: {e}"))?);
             let attrs = e.metadata();
             if mode_is_symlink(attrs.permissions) {
                 match s.metadata(rpath.clone()).await {
@@ -450,7 +539,7 @@ async fn plan_download(s: &SftpSession, remote: &str, local: &Path) -> Result<Pl
                     Err(_) => continue, // broken link
                 }
             } else if mode_is_dir(attrs.permissions) {
-                stack.push((rpath, lpath));
+                stack.push((rpath, lpath, depth + 1));
             } else {
                 plan.file(rpath, lpath, attrs.size.unwrap_or(0));
             }
@@ -594,9 +683,10 @@ pub async fn sftp_download(
     on_progress: Channel<TransferProgress>,
 ) -> Result<(), String> {
     let s = st.get(&sftp_id)?;
-    let guard = TransferGuard::new(&st, &transfer_id);
     let local_root = PathBuf::from(&local_path);
-    let plan = plan_download(&s, &remote_path, &local_root).await?;
+    check_local_target(&local_root)?;
+    let guard = TransferGuard::new(&st, &transfer_id);
+    let plan = plan_download(&s, &remote_path, &local_root, &guard).await?;
     let mut prog = Progress::new(on_progress, &transfer_id, plan.total);
 
     let res: Result<(), CopyErr> = async {
@@ -792,9 +882,150 @@ pub async fn local_remove(paths: Vec<String>) -> Result<(), String> {
         .map_err(es)?
 }
 
+// ───────────────────────── open in editor (Notepad) ─────────────────────────
+
+/// Root of the temp folders that hold remote files opened for editing.
+fn edit_root() -> PathBuf {
+    std::env::temp_dir().join("hi-way-edit")
+}
+
+/// A fresh, private temp path for editing the remote file `name` (one folder per file, so
+/// two files with the same name never collide). The name is sanitized like a download.
+#[tauri::command]
+pub fn edit_temp_file(name: String) -> Result<String, String> {
+    let n = safe_local_name(&name)?;
+    let dir = edit_root().join(uuid::Uuid::new_v4().to_string());
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    Ok(dir.join(n).to_string_lossy().into_owned())
+}
+
+/// The per-file folder of a path made by `edit_temp_file`, i.e. exactly
+/// `<edit_root>\<uuid>\<name>` → `<edit_root>\<uuid>`; None for anything else.
+/// `Path::parent` is purely lexical, so a plain "grandparent is edit_root" check also accepts
+/// `<edit_root>\..\x` — whose parent `<edit_root>\..` is the whole temp folder.
+fn edit_dir_of(p: &Path) -> Option<&Path> {
+    let rest = p.strip_prefix(edit_root()).ok()?;
+    let mut comps = rest.components();
+    let (Some(Component::Normal(dir)), Some(Component::Normal(_)), None) = (comps.next(), comps.next(), comps.next()) else {
+        return None;
+    };
+    uuid::Uuid::parse_str(dir.to_str()?).ok()?;
+    p.parent()
+}
+
+/// Removes the temp folder of a file made by `edit_temp_file` (refuses anything else).
+#[tauri::command]
+pub fn edit_temp_cleanup(path: String) -> Result<(), String> {
+    let dir = edit_dir_of(Path::new(&path)).ok_or("not an edit temp file")?;
+    match std::fs::remove_dir_all(dir) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("{}: {e}", dir.display())),
+    }
+}
+
+/// Last-modified time of a local file in milliseconds, or None if it doesn't exist.
+#[tauri::command]
+pub fn local_mtime(path: String) -> Option<f64> {
+    let m = std::fs::metadata(&path).ok()?;
+    let t = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+    Some(t.as_millis() as f64)
+}
+
+/// Opens a local file in the system text editor (Notepad on Windows).
+#[tauri::command]
+pub fn open_in_editor(path: String) -> Result<(), String> {
+    if !Path::new(&path).is_file() {
+        return Err(format!("{path}: not a file"));
+    }
+    #[cfg(windows)]
+    let mut cmd = {
+        let sysroot = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| "C:\\Windows".into());
+        let mut c = std::process::Command::new(sysroot.join("System32\\notepad.exe"));
+        c.arg(&path);
+        c
+    };
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = std::process::Command::new("open");
+        c.args(["-t", &path]);
+        c
+    };
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let mut cmd = {
+        let mut c = std::process::Command::new("xdg-open");
+        c.arg(&path);
+        c
+    };
+    cmd.spawn().map(|_| ()).map_err(|e| format!("could not start the editor: {e}"))
+}
+
+/// Permanently delete one local file or directory tree (no Recycle Bin). Used only after a
+/// "move to server" upload has succeeded. Links (symlinks / junctions) are removed themselves,
+/// never followed, so nothing outside the tree is touched.
+#[tauri::command]
+pub async fn local_delete_permanent(path: String) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        let p = Path::new(&path);
+        let meta = std::fs::symlink_metadata(p).map_err(|e| format!("{path}: {e}"))?;
+        let ft = meta.file_type();
+        let res = if ft.is_symlink() {
+            // a directory symlink / junction on Windows must be removed with remove_dir
+            std::fs::remove_file(p).or_else(|_| std::fs::remove_dir(p))
+        } else if ft.is_dir() {
+            std::fs::remove_dir_all(p)
+        } else {
+            std::fs::remove_file(p)
+        };
+        res.map_err(|e| format!("{path}: {e}"))
+    })
+    .await
+    .map_err(es)?
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edit_temp_roundtrip_and_guard() {
+        let p = edit_temp_file("notes: v1.txt".into()).unwrap();
+        let path = Path::new(&p);
+        assert!(path.starts_with(edit_root()));
+        assert_eq!(path.file_name().unwrap(), "notes_ v1.txt"); // sanitized like a download
+        std::fs::write(path, b"x").unwrap();
+        assert!(local_mtime(p.clone()).is_some());
+        edit_temp_cleanup(p.clone()).unwrap();
+        assert!(!path.parent().unwrap().exists());
+        assert!(local_mtime(p.clone()).is_none());
+        edit_temp_cleanup(p).unwrap(); // already gone: fine
+
+        // never deletes outside its own temp folders
+        let outside = std::env::temp_dir().join(format!("hiway-guard-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&outside).unwrap();
+        let f = outside.join("a.txt");
+        std::fs::write(&f, b"x").unwrap();
+        assert!(edit_temp_cleanup(f.to_string_lossy().into_owned()).is_err());
+        assert!(edit_temp_cleanup(edit_root().join("a.txt").to_string_lossy().into_owned()).is_err());
+        assert!(edit_temp_file("..".into()).is_err());
+        // Lexical `..` must not pass for "a folder inside edit_root". Checked on the pure helper:
+        // calling edit_temp_cleanup with these would wipe the whole temp folder if it regressed.
+        let id = uuid::Uuid::new_v4().to_string();
+        assert_eq!(edit_dir_of(&edit_root().join(&id).join("a.txt")), Some(edit_root().join(&id).as_path()));
+        for bad in [
+            edit_root().join("..").join("x"),
+            edit_root().join(&id).join("..").join("x"),
+            edit_root().join(&id).join(".."),
+            edit_root().join("not-a-uuid").join("x"),
+            edit_root().join(&id).join("a").join("b"),
+            edit_root().join(&id),
+            std::env::temp_dir().join(&id).join("x"),
+        ] {
+            assert!(edit_dir_of(&bad).is_none(), "{} accepted", bad.display());
+        }
+        assert!(f.exists());
+        std::fs::remove_dir_all(&outside).unwrap();
+    }
 
     #[test]
     fn perm_strings() {
@@ -827,6 +1058,75 @@ mod tests {
         assert_eq!(posix_basename("/a/b/c.txt"), "c.txt");
         assert_eq!(posix_basename("/a/b/"), "b");
         assert_eq!(posix_basename("x"), "x");
+    }
+
+    #[test]
+    fn server_names_cannot_escape_the_download_folder() {
+        // classic traversal / absolute / UNC / drive-relative / ADS payloads
+        for evil in [
+            r"..\..\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup\x.cmd",
+            r"C:\Windows\System32\evil.dll",
+            r"C:evil.txt",
+            r"\\attacker\share\x.exe",
+            r"\Windows\x",
+            "file.txt:hidden",
+            "..\\",
+            "...",
+            " .. ",
+        ] {
+            let safe = safe_local_name(evil).unwrap();
+            let base = Path::new(if cfg!(windows) { r"C:\Users\me\Downloads" } else { "/home/me/dl" });
+            let joined = base.join(&safe);
+            assert_eq!(joined.parent(), Some(base), "{evil:?} -> {safe:?} escaped");
+            assert!(!safe.contains(['\\', ':', '/']), "{evil:?} -> {safe:?}");
+            assert!(!safe.ends_with(['.', ' ']), "{evil:?} -> {safe:?}");
+        }
+        // impossible as a single POSIX name: refuse the transfer
+        for evil in ["", ".", "..", "../../etc/passwd", "a/b", "nul\0byte"] {
+            assert!(safe_local_name(evil).is_err(), "{evil:?} accepted");
+        }
+    }
+
+    #[test]
+    fn ordinary_names_survive_sanitizing() {
+        assert_eq!(safe_local_name("report.pdf").unwrap(), "report.pdf");
+        assert_eq!(safe_local_name(".bashrc").unwrap(), ".bashrc");
+        assert_eq!(safe_local_name("ünïcødé ✓.txt").unwrap(), "ünïcødé ✓.txt");
+        assert_eq!(safe_local_name("backup 10:30.tar").unwrap(), "backup 10_30.tar");
+        assert_eq!(safe_local_name("what?.txt").unwrap(), "what_.txt");
+        assert_eq!(safe_local_name("trailing.").unwrap(), "trailing_");
+        assert_eq!(safe_local_name("CON").unwrap(), "_CON");
+        assert_eq!(safe_local_name("nul.tar.gz").unwrap(), "_nul.tar.gz");
+        assert_eq!(safe_local_name("lpt1 .txt").unwrap(), "_lpt1 .txt");
+        assert_eq!(safe_local_name("console").unwrap(), "console");
+        assert_eq!(safe_local_name("tab\there").unwrap(), "tab_here");
+    }
+
+    #[test]
+    fn display_reordering_characters_are_neutralized() {
+        // "invoice<RLO>fdp.exe" would show as "invoiceexe.pdf" in Explorer
+        assert_eq!(safe_local_name("invoice\u{202E}fdp.exe").unwrap(), "invoice_fdp.exe");
+        for c in ['\u{061C}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202D}', '\u{2066}', '\u{2069}'] {
+            let n = safe_local_name(&format!("a{c}b")).unwrap();
+            assert_eq!(n, "a_b", "U+{:04X}", c as u32);
+        }
+        // ordinary right-to-left text stays as it is
+        assert_eq!(safe_local_name("שלום.txt").unwrap(), "שלום.txt");
+    }
+
+    #[test]
+    fn local_download_target_is_checked() {
+        if cfg!(windows) {
+            assert!(check_local_target(Path::new(r"C:\Users\me\Downloads\a.txt")).is_ok());
+            assert!(check_local_target(Path::new(r"C:\Users\me\Downloads\..\..\Startup\a.cmd")).is_err());
+            assert!(check_local_target(Path::new(r"C:\Users\me\Downloads\a.txt:ads")).is_err());
+            assert!(check_local_target(Path::new(r"relative\a.txt")).is_err());
+            assert!(check_local_target(Path::new(r"C:\Users\me\CON")).is_err());
+        } else {
+            assert!(check_local_target(Path::new("/home/me/a.txt")).is_ok());
+            assert!(check_local_target(Path::new("/home/me/../../etc/a")).is_err());
+            assert!(check_local_target(Path::new("rel/a")).is_err());
+        }
     }
 
     fn fe(name: &str, is_dir: bool) -> FileEntry {

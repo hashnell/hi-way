@@ -81,13 +81,21 @@ function TabItem({ tab, index, active }: { tab: Tab; index: number; active: bool
         showMenu(e, [
           { label: "Rename…", onClick: () => (setVal(tab.title), setEditing(true)) },
           { label: "Duplicate tab", disabled: conn?.status !== "connected", onClick: () => duplicateTab(connId) },
-          { label: "Open SFTP", disabled: conn?.status !== "connected", onClick: () => connId && openSftp({ connId, newTab: true }) },
-          { label: "Port forwarding…", disabled: conn?.status !== "connected", onClick: () => connId && openForwardManager(connId) },
+          ...(conn?.local
+            ? []
+            : [
+                { label: "Open SFTP", disabled: conn?.status !== "connected", onClick: () => connId && openSftp({ connId, newTab: true }) },
+                { label: "Port forwarding…", disabled: conn?.status !== "connected", onClick: () => connId && openForwardManager(connId) },
+              ]),
           { label: "Broadcast input to all panes", checked: tab.broadcast, onClick: () => getApp().toggleBroadcast(tab.id) },
-          { separator: true },
-          conn?.status === "connected"
-            ? { label: "Disconnect", onClick: () => connId && void disconnect(connId) }
-            : { label: "Reconnect", disabled: !conn, onClick: () => connId && void reconnect(connId) },
+          ...(conn?.local
+            ? []
+            : [
+                { separator: true },
+                conn?.status === "connected"
+                  ? { label: "Disconnect", onClick: () => connId && void disconnect(connId) }
+                  : { label: "Reconnect", disabled: !conn, onClick: () => connId && void reconnect(connId) },
+              ]),
           { separator: true },
           { label: "Close other tabs", onClick: () => void closeOtherTabs(tab.id) },
           { label: "Close tab", danger: true, onClick: () => void closeTabAction(tab.id) },

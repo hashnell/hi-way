@@ -1,9 +1,11 @@
 mod forward;
 mod keys;
+mod local;
 mod sftp;
 mod ssh;
 mod state;
 mod store;
+mod vault;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -14,6 +16,14 @@ pub fn run() {
         .manage(sftp::SftpState::default())
         .manage(forward::ForwardState::default())
         .invoke_handler(tauri::generate_handler![
+            // vault (encrypted storage for everything below)
+            vault::vault_status,
+            vault::vault_create,
+            vault::vault_unlock,
+            vault::vault_set_password,
+            vault::vault_reset,
+            vault::vault_get_items,
+            vault::vault_set_items,
             // store
             store::store_load,
             store::store_upsert_session,
@@ -28,6 +38,9 @@ pub fn run() {
             ssh::term_write,
             ssh::term_resize,
             ssh::term_close,
+            // local shells (share term_write / term_resize / term_close)
+            local::local_shells,
+            local::local_term_open,
             // sftp + local fs
             sftp::sftp_open,
             sftp::sftp_close,
@@ -46,6 +59,11 @@ pub fn run() {
             sftp::local_mkdir,
             sftp::local_rename,
             sftp::local_remove,
+            sftp::local_delete_permanent,
+            sftp::edit_temp_file,
+            sftp::edit_temp_cleanup,
+            sftp::local_mtime,
+            sftp::open_in_editor,
             // keys
             keys::key_generate,
             keys::key_inspect,

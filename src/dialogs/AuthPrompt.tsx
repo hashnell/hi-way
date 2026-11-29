@@ -13,6 +13,8 @@ function AuthBody(props: {
   message: string;
   retry: boolean;
   canSave: boolean;
+  /** checkbox text; defaults to "Save <kind> in the session store" */
+  saveLabel?: string;
   done: (r: AuthPromptResult | null) => void;
 }) {
   const [secret, setSecret] = useState("");
@@ -64,7 +66,7 @@ function AuthBody(props: {
         {props.canSave && (
           <label className="check">
             <input type="checkbox" checked={save} onChange={(e) => setSave(e.target.checked)} />
-            Save {props.kind} in the session store
+            {props.saveLabel ?? `Save ${props.kind} in the session store`}
           </label>
         )}
       </form>
@@ -78,6 +80,7 @@ export function authPrompt(opts: {
   message: string;
   retry: boolean;
   canSave: boolean;
+  saveLabel?: string;
 }): Promise<AuthPromptResult | null> {
   return new Promise((resolve) => {
     openModal(

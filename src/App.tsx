@@ -1,3 +1,4 @@
+import { openLocalShell, wireLocalShells } from "./state/local";
 import { useEffect } from "react";
 import { Logo } from "./components/Icon";
 import { ContextMenu, DragGhost, ModalHost, Toasts } from "./components/Overlays";
@@ -6,6 +7,7 @@ import { StatusBar } from "./components/StatusBar";
 import { TabBar } from "./components/TabBar";
 import { TabView } from "./components/TabView";
 import { Toolbar } from "./components/Toolbar";
+import { VaultGate } from "./components/VaultGate";
 import { showKeyHelp } from "./dialogs/KeyHelp";
 import { openKeyManager } from "./dialogs/KeyManager";
 import { openSessionEditor } from "./dialogs/SessionEditor";
@@ -14,24 +16,48 @@ import { wireConnectionEvents } from "./state/connect";
 import { installKeybindings } from "./state/keybindings";
 import { loadStore } from "./state/sessions";
 import { useSettings } from "./state/settings";
+import { forgetLegacyStorage, hydrateVaultLists, refreshVault, useVault } from "./state/vault";
 import { wireTerminalRegistry } from "./terminal/registry";
+// vault-backed lists register themselves on import; make sure they exist before the vault opens
+import "./state/bookmarks";
+import "./state/history";
+import "./state/snippets";
 
 export default function App() {
   const uiMode = useSettings((s) => s.uiMode);
   const collapsed = useSettings((s) => s.sidebarCollapsed);
   const tabs = useApp((s) => s.tabs);
   const activeTabId = useApp((s) => s.activeTabId);
+  const unlocked = useVault((s) => s.state === "unlocked");
 
   useEffect(() => {
     wireTerminalRegistry();
+    wireLocalShells();
     wireConnectionEvents();
     installKeybindings();
-    void loadStore();
+    forgetLegacyStorage();
+    void refreshVault();
   }, []);
+
+  // everything saved lives in the vault: load it once it is open
+  useEffect(() => {
+    if (!unlocked) return;
+    void loadStore();
+    void hydrateVaultLists();
+  }, [unlocked]);
 
   useEffect(() => {
     document.documentElement.dataset.ui = uiMode;
   }, [uiMode]);
+
+  if (!unlocked)
+    return (
+      <div className="app">
+        <VaultGate />
+        <ModalHost />
+        <Toasts />
+      </div>
+    );
 
   return (
     <div className="app">
@@ -99,6 +125,9 @@ function Welcome() {
       <div className="welcome__actions">
         <button className="btn btn--primary" onClick={() => openSessionEditor(null)}>
           New session
+        </button>
+        <button className="btn" onClick={() => void openLocalShell()}>
+          PowerShell
         </button>
         <button className="btn" onClick={() => openKeyManager()}>
           SSH keys

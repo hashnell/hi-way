@@ -32,6 +32,8 @@ export interface MenuItem {
   danger?: boolean;
   checked?: boolean;
   separator?: boolean;
+  /** non-clickable section heading */
+  header?: boolean;
 }
 
 interface UiState {

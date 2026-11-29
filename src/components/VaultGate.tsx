@@ -1,0 +1,169 @@
+// Startup screen shown until the vault is open: first-run setup, master-password unlock,
+// and recovery when the vault cannot be opened.
+
+import { type FormEvent, useState } from "react";
+import { vaultCreate, vaultReset, vaultUnlock } from "../api";
+import { confirmDialog } from "../dialogs/Modal";
+import { errMsg } from "../lib/util";
+import { getVault, useVault } from "../state/vault";
+import { Logo } from "./Icon";
+
+export const MIN_PASSWORD = 8;
+
+/** Validates a new master password + its confirmation; null = fine. */
+export function newPasswordError(pw: string, confirm: string): string | null {
+  if (pw.length < MIN_PASSWORD) return `Use at least ${MIN_PASSWORD} characters`;
+  if (pw !== confirm) return "The two passwords do not match";
+  return null;
+}
+
+export function VaultGate() {
+  const st = useVault((s) => s.state);
+  const error = useVault((s) => s.error);
+  return (
+    <div className="vault-gate">
+      <div className="vault-card">
+        <div className="vault-card__brand">
+          <Logo size={40} />
+          <span className="brand__name">
+            Hi<span className="brand__dash">-</span>Way
+          </span>
+        </div>
+        {st === "loading" && <p className="muted center">Opening your vault…</p>}
+        {st === "new" && <Setup />}
+        {st === "locked" && <Unlock />}
+        {st === "error" && <Broken message={error ?? "Unknown error"} />}
+      </div>
+    </div>
+  );
+}
+
+function Setup() {
+  const [pw, setPw] = useState("");
+  const [confirm, setConfirm] = useState("");
+  const [err, setErr] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const create = async (password: string | null) => {
+    setBusy(true);
+    setErr(null);
+    try {
+      getVault().set(await vaultCreate(password));
+    } catch (e) {
+      setErr(errMsg(e));
+      setBusy(false);
+    }
+  };
+
+  const submit = (e: FormEvent) => {
+    e.preventDefault();
+    const bad = newPasswordError(pw, confirm);
+    if (bad) return setErr(bad);
+    void create(pw);
+  };
+
+  return (
+    <form onSubmit={submit}>
+      <h2 className="vault-card__title">Protect what Hi-Way saves</h2>
+      <p className="vault-card__text">
+        Sessions, saved passwords, bookmarks, snippets and history are stored in one encrypted vault on this PC. Choose a master
+        password to unlock it each time Hi-Way starts.
+      </p>
+      <label className="field">
+        <span className="field__label">Master password</span>
+        <input className="input" type="password" value={pw} onChange={(e) => (setPw(e.target.value), setErr(null))} autoFocus disabled={busy} />
+      </label>
+      <label className="field">
+        <span className="field__label">Repeat it</span>
+        <input className="input" type="password" value={confirm} onChange={(e) => (setConfirm(e.target.value), setErr(null))} disabled={busy} />
+      </label>
+      <div className="hint">There is no way to recover a forgotten master password — the vault can only be started over, empty.</div>
+      {err && <div className="form-error">{err}</div>}
+      <button className="btn btn--primary vault-card__main" type="submit" disabled={busy}>
+        {busy ? "Creating…" : "Create vault"}
+      </button>
+      <button type="button" className="btn btn--ghost vault-card__alt" disabled={busy} onClick={() => void create(null)}>
+        Skip — protect it with my Windows account only
+      </button>
+      <div className="hint center">You can set, change or remove the master password later in Settings.</div>
+    </form>
+  );
+}
+
+async function startOver(reason: string): Promise<void> {
+  const ok = await confirmDialog({
+    title: "Start with an empty vault?",
+    message: (
+      <>
+        {reason} Hi-Way will set the current vault file aside (it is renamed, not deleted) and start over with no saved sessions,
+        bookmarks or snippets.
+      </>
+    ),
+    confirmLabel: "Start over",
+    danger: true,
+  });
+  if (ok) getVault().set(await vaultReset());
+}
+
+function Unlock() {
+  const [pw, setPw] = useState("");
+  const [err, setErr] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    if (!pw) return;
+    setBusy(true);
+    setErr(null);
+    try {
+      getVault().set(await vaultUnlock(pw));
+    } catch (e) {
+      setErr(errMsg(e));
+      setPw("");
+      setBusy(false);
+    }
+  };
+
+  return (
+    <form onSubmit={(e) => void submit(e)}>
+      <h2 className="vault-card__title">Unlock Hi-Way</h2>
+      <label className="field">
+        <span className="field__label">Master password</span>
+        <input className="input" type="password" value={pw} onChange={(e) => (setPw(e.target.value), setErr(null))} autoFocus disabled={busy} />
+      </label>
+      {err && <div className="form-error">{err}</div>}
+      <button className="btn btn--primary vault-card__main" type="submit" disabled={busy || !pw}>
+        {busy ? "Unlocking…" : "Unlock"}
+      </button>
+      <button
+        type="button"
+        className="btn btn--ghost vault-card__alt"
+        disabled={busy}
+        onClick={() => void startOver("A forgotten master password cannot be recovered.").catch((e) => setErr(errMsg(e)))}
+      >
+        Forgot the master password?
+      </button>
+    </form>
+  );
+}
+
+function Broken({ message }: { message: string }) {
+  const [err, setErr] = useState<string | null>(null);
+  return (
+    <div>
+      <h2 className="vault-card__title">The vault cannot be opened</h2>
+      <div className="form-error">{message}</div>
+      {err && <div className="form-error">{err}</div>}
+      <button className="btn btn--primary vault-card__main" onClick={() => location.reload()}>
+        Try again
+      </button>
+      <button
+        type="button"
+        className="btn btn--ghost vault-card__alt"
+        onClick={() => void startOver("The saved data cannot be read.").catch((e) => setErr(errMsg(e)))}
+      >
+        Start over with an empty vault
+      </button>
+    </div>
+  );
+}

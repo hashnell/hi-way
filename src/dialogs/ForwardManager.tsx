@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from "react";
 import { type ActiveForward, type ForwardKind, type ForwardSpec, forwardList, forwardStart, forwardStop } from "../api";
+import { forwardExposure } from "../lib/forwards";
 import { errMsg, uuid } from "../lib/util";
 import { getApp, sessionForConn, useApp } from "../state/app";
 import { openModal, toast } from "../state/ui";
@@ -170,6 +171,7 @@ function ForwardManagerBody({ connId, close }: { connId: string; close: () => vo
         {form.kind === "remote" && "Listens on the server and tunnels back to the destination as seen from this PC."}
         {form.kind === "dynamic" && "Starts a local SOCKS5 proxy that routes traffic through the server."}
       </div>
+      {forwardExposure(form) && <div className="form-error">⚠ {forwardExposure(form)}</div>}
     </Modal>
   );
 }
@@ -177,6 +179,10 @@ function ForwardManagerBody({ connId, close }: { connId: string; close: () => vo
 export function openForwardManager(connId: string) {
   if (!getApp().connections[connId]) {
     toast.warn("No such connection");
+    return;
+  }
+  if (getApp().connections[connId].local) {
+    toast.info("Port forwarding is only available for SSH connections");
     return;
   }
   openModal((close) => <ForwardManagerBody connId={connId} close={close} />);

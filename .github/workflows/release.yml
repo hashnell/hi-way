@@ -6,42 +6,47 @@ on:
   push:
     tags: ["v*"]
 
-permissions:
-  contents: write
+permissions: {}
 
 jobs:
   release:
     name: Build installer
     runs-on: windows-latest
+    permissions:
+      contents: write # create the draft release and upload the installer
+    # No dependency / build caches in this job: the installer is built from the lockfiles alone.
+    # Caches are shared with the CI workflow, so a poisoned cache entry would otherwise end up
+    # inside the shipped binary.
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
+      # The tag name goes through an env var, never ${{ }} inside the script: git allows
+      # "$(...)" in ref names, which pwsh would execute inside a double-quoted string.
       - name: Check tag matches app version
         shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
         run: |
           $v = (Get-Content src-tauri/tauri.conf.json -Raw | ConvertFrom-Json).version
-          if ("v$v" -ne "${{ github.ref_name }}") {
-            Write-Error "Tag ${{ github.ref_name }} does not match app version v$v (src-tauri/tauri.conf.json)"
+          if ("v$v" -ne $env:TAG) {
+            Write-Error "Tag $env:TAG does not match app version v$v (src-tauri/tauri.conf.json)"
             exit 1
           }
 
-      - uses: pnpm/action-setup@v4
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4.3.0
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: lts/*
-          cache: pnpm
 
-      - uses: dtolnay/rust-toolchain@stable
-
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
-          workspaces: src-tauri -> target
+          toolchain: stable
 
       - name: Install JS dependencies
         run: pnpm install --frozen-lockfile
 
-      - uses: tauri-apps/tauri-action@v0
+      - uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0.6.2
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:

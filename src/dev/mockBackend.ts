@@ -264,8 +264,54 @@ function randomFp() {
   return "SHA256:" + Array.from({ length: 43 }, () => c[Math.floor(Math.random() * c.length)]).join("");
 }
 
+// ── vault (dev: starts "new" every reload; nothing is encrypted here) ──
+const vault: { exists: boolean; open: boolean; password: string | null; items: Record<string, unknown[]> } = {
+  exists: false,
+  open: false,
+  password: null,
+  items: {},
+};
+const vaultStat = () => ({
+  state: !vault.exists ? "new" : vault.open ? "unlocked" : "locked",
+  mode: vault.exists ? (vault.password ? "password" : "windows") : null,
+});
+const needOpen = () => {
+  if (!vault.open) throw "The vault is locked";
+};
+
 async function handle(cmd: string, a: Args): Promise<unknown> {
   switch (cmd) {
+    // vault
+    case "vault_status":
+      await sleep(100);
+      if (vault.exists && !vault.password) vault.open = true;
+      return vaultStat();
+    case "vault_create":
+      await sleep(300);
+      Object.assign(vault, { exists: true, open: true, password: (a.password as string | null) ?? null });
+      return vaultStat();
+    case "vault_unlock":
+      await sleep(400);
+      if (a.password !== vault.password) throw "Wrong master password";
+      vault.open = true;
+      return vaultStat();
+    case "vault_set_password":
+      needOpen();
+      await sleep(300);
+      if (vault.password && a.current !== vault.password) throw "The current master password is wrong";
+      vault.password = (a.new as string | null) ?? null;
+      return vaultStat();
+    case "vault_reset":
+      Object.assign(vault, { exists: false, open: false, password: null, items: {} });
+      return vaultStat();
+    case "vault_get_items":
+      needOpen();
+      return structuredClone(vault.items[a.kind as string] ?? []);
+    case "vault_set_items":
+      needOpen();
+      vault.items[a.kind as string] = structuredClone(a.items as unknown[]);
+      return null;
+
     // store
     case "store_load":
       await sleep(150);
@@ -359,6 +405,38 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
           out(sh, prompt(sh) + c.profile.startupCommand + "\r\n");
           out(sh, " 12:00:01 up 42 days,  3:14,  1 user,  load average: 0.08, 0.03, 0.01\r\n");
         }
+        out(sh, prompt(sh));
+      }, 30);
+      return termId;
+    }
+    case "edit_temp_file":
+      return `C:\\Users\\you\\AppData\\Local\\Temp\\hi-way-edit\\${crypto.randomUUID()}\\${a.name as string}`;
+    case "edit_temp_cleanup":
+    case "open_in_editor":
+      return null;
+    case "local_mtime":
+      return 1;
+    case "local_shells":
+      return [
+        { id: "pwsh", name: "PowerShell 7", path: "C:\\Program Files\\PowerShell\\7\\pwsh.exe" },
+        { id: "powershell", name: "Windows PowerShell", path: "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" },
+        { id: "cmd", name: "Command Prompt", path: "C:\\Windows\\System32\\cmd.exe" },
+      ];
+    case "local_term_open": {
+      await sleep(60);
+      const termId = crypto.randomUUID();
+      const sh: Shell = {
+        connId: "local",
+        ch: a.onData as Chan<ArrayBuffer>,
+        line: "",
+        cols: a.cols as number,
+        rows: a.rows as number,
+        user: "you",
+        host: "this-pc",
+      };
+      shells.set(termId, sh);
+      setTimeout(() => {
+        out(sh, `\x1b[90mHi-Way mock local shell (${a.shellId as string}) — type "help"\x1b[0m\r\n`);
         out(sh, prompt(sh));
       }, 30);
       return termId;
@@ -479,6 +557,9 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
     }
     case "local_remove":
       for (const p of a.paths as string[]) removeEntry(localFs, p, "\\"); // "Recycle Bin"
+      return null;
+    case "local_delete_permanent":
+      removeEntry(localFs, a.path as string, "\\");
       return null;
 
     // forwards

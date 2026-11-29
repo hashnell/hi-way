@@ -1,0 +1,211 @@
+import { useState } from "react";
+import { Icon } from "../components/Icon";
+import { type Bookmark, getBookmarks, groupBookmarks, useBookmarks } from "../state/bookmarks";
+import { openModal } from "../state/ui";
+import { confirmDialog, Modal } from "./Modal";
+
+/** What the SFTP pane that opened the dialog is currently showing, and how to jump it somewhere. */
+export interface BookmarkContext {
+  localPath: string;
+  remotePath: string;
+  go: (b: Bookmark) => void;
+}
+
+function BookmarkForm({ initial, ctx, done }: { initial: Partial<Bookmark>; ctx?: BookmarkContext; done: (saved: boolean) => void }) {
+  const groups = [...new Set(useBookmarks((s) => s.bookmarks).map((b) => b.group).filter(Boolean))];
+  const [b, setB] = useState({ name: "", group: "", local: "", remote: "", ...initial });
+  const [err, setErr] = useState<string | null>(null);
+  const up = (patch: Partial<Bookmark>) => {
+    setB((x) => ({ ...x, ...patch }));
+    setErr(null);
+  };
+
+  const submit = () => {
+    if (!b.name.trim()) return setErr("Name required");
+    if (!b.local.trim() && !b.remote.trim()) return setErr("Enter a local or a remote directory (or both)");
+    getBookmarks().save(b);
+    done(true);
+  };
+
+  const pathField = (key: "local" | "remote", label: string, current: string | undefined, placeholder: string) => (
+    <label className="field field--wide">
+      <span className="field__label">{label}</span>
+      <div className="input-row">
+        <input className="input mono" value={b[key]} placeholder={placeholder} onChange={(e) => up({ [key]: e.target.value })} spellCheck={false} />
+        {current && (
+          <button type="button" className="btn btn--sm" title={current} onClick={() => up({ [key]: current })}>
+            Current
+          </button>
+        )}
+      </div>
+    </label>
+  );
+
+  return (
+    <Modal
+      title={initial.id ? "Edit bookmark" : "New bookmark"}
+      onClose={() => done(false)}
+      width={520}
+      footer={
+        <>
+          <button className="btn" onClick={() => done(false)}>
+            Cancel
+          </button>
+          <button className="btn btn--primary" onClick={submit}>
+            Save
+          </button>
+        </>
+      }
+    >
+      <form
+        className="form-grid"
+        onSubmit={(e) => {
+          e.preventDefault();
+          submit();
+        }}
+      >
+        <label className="field">
+          <span className="field__label">Name</span>
+          <input className="input" value={b.name} onChange={(e) => up({ name: e.target.value })} spellCheck={false} />
+        </label>
+        <label className="field">
+          <span className="field__label">Group (optional)</span>
+          <input className="input" list="bm-groups" value={b.group} onChange={(e) => up({ group: e.target.value })} spellCheck={false} />
+          <datalist id="bm-groups">
+            {groups.map((g) => (
+              <option key={g} value={g} />
+            ))}
+          </datalist>
+        </label>
+        {pathField("local", "Local directory", ctx?.localPath, "leave empty to keep the local side where it is")}
+        {pathField("remote", "Remote directory", ctx?.remotePath, "leave empty to keep the remote side where it is")}
+        <button type="submit" hidden />
+      </form>
+      <div className="hint">Bookmarks are global: the remote directory is opened on whichever server the SFTP pane is connected to.</div>
+      {err && <div className="form-error">{err}</div>}
+    </Modal>
+  );
+}
+
+/** Opens the add / edit form. Resolves true if the bookmark was saved. */
+export function editBookmark(initial: Partial<Bookmark>, ctx?: BookmarkContext): Promise<boolean> {
+  return new Promise((resolve) => {
+    openModal(
+      (close) => (
+        <BookmarkForm
+          initial={initial}
+          ctx={ctx}
+          done={(saved) => {
+            close();
+            resolve(saved);
+          }}
+        />
+      ),
+      () => resolve(false),
+    );
+  });
+}
+
+/** Suggested bookmark for what the pane shows now: named after the remote (or local) folder. */
+export function bookmarkFromCurrent(ctx: BookmarkContext): Partial<Bookmark> {
+  const last = (p: string) => p.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || p;
+  return { name: ctx.remotePath ? last(ctx.remotePath) : last(ctx.localPath), local: ctx.localPath, remote: ctx.remotePath };
+}
+
+function BookmarkManager({ ctx, close }: { ctx?: BookmarkContext; close: () => void }) {
+  const bookmarks = useBookmarks((s) => s.bookmarks);
+  const { remove, move } = getBookmarks();
+
+  const del = async (b: Bookmark) => {
+    const ok = await confirmDialog({
+      title: "Delete bookmark?",
+      message: (
+        <>
+          Delete the bookmark <code>{b.name}</code>? Only the bookmark is removed — no files are touched.
+        </>
+      ),
+      confirmLabel: "Delete",
+      danger: true,
+    });
+    if (ok) remove(b.id);
+  };
+
+  return (
+    <Modal
+      title="SFTP bookmarks"
+      onClose={close}
+      width={760}
+      footer={
+        <>
+          <button className="btn" style={{ marginRight: "auto" }} onClick={() => void editBookmark(ctx ? bookmarkFromCurrent(ctx) : {}, ctx)}>
+            <Icon name="plus" size={13} /> Add…
+          </button>
+          <button className="btn" onClick={close}>
+            Close
+          </button>
+        </>
+      }
+    >
+      <table className="table bm-table">
+        <thead>
+          <tr>
+            <th>Name</th>
+            <th>Local directory</th>
+            <th>Remote directory</th>
+            <th />
+          </tr>
+        </thead>
+        <tbody>
+          {groupBookmarks(bookmarks).map(({ group, items }) => [
+            group ? (
+              <tr key={`g:${group}`} className="bm-group">
+                <td colSpan={4}>{group}</td>
+              </tr>
+            ) : null,
+            ...items.map((b, i) => (
+              <tr key={b.id} onDoubleClick={() => ctx && (ctx.go(b), close())}>
+                <td className="bm-name">{b.name}</td>
+                <td className="mono bm-path" title={b.local}>
+                  {b.local || <span className="muted">—</span>}
+                </td>
+                <td className="mono bm-path" title={b.remote}>
+                  {b.remote || <span className="muted">—</span>}
+                </td>
+                <td className="right bm-actions">
+                  {ctx && (
+                    <button className="btn btn--sm btn--primary" title="Open this location" onClick={() => (ctx.go(b), close())}>
+                      Go
+                    </button>
+                  )}
+                  <button className="icon-btn" title="Move up" disabled={i === 0} onClick={() => move(b.id, -1)}>
+                    <Icon name="up" size={13} />
+                  </button>
+                  <button className="icon-btn" title="Move down" disabled={i === items.length - 1} onClick={() => move(b.id, 1)}>
+                    <Icon name="chevronDown" size={13} />
+                  </button>
+                  <button className="icon-btn" title="Edit" onClick={() => void editBookmark(b, ctx)}>
+                    <Icon name="edit" size={13} />
+                  </button>
+                  <button className="icon-btn" title="Delete" onClick={() => void del(b)}>
+                    <Icon name="trash" size={13} />
+                  </button>
+                </td>
+              </tr>
+            )),
+          ])}
+          {!bookmarks.length && (
+            <tr>
+              <td colSpan={4} className="muted center">
+                No bookmarks yet. Browse to a folder and use “Bookmark this location”, or click Add.
+              </td>
+            </tr>
+          )}
+        </tbody>
+      </table>
+    </Modal>
+  );
+}
+
+export function openBookmarkManager(ctx?: BookmarkContext) {
+  openModal((close) => <BookmarkManager ctx={ctx} close={close} />);
+}

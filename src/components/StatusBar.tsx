@@ -10,7 +10,7 @@ export function StatusBar() {
   const conn = useApp((s) => (pane ? s.connections[pane.connId] : undefined));
   const size = useApp((s) => (pane ? s.termSizes[pane.id] : undefined));
   const prefix = useApp((s) => s.prefixActive);
-  const nConns = useApp((s) => Object.values(s.connections).filter((c) => c.status === "connected").length);
+  const nConns = useApp((s) => Object.values(s.connections).filter((c) => c.status === "connected" && !c.local).length);
   const prefixKey = useSettings((s) => s.prefixKey);
   const paneCount = tab ? listPanes(tab.layout).length : 0;
 

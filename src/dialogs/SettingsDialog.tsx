@@ -1,6 +1,8 @@
 import { useState } from "react";
 import { cls } from "../lib/util";
 import { DEFAULT_FONT, comboFromEvent, useSettings } from "../state/settings";
+import { useVault } from "../state/vault";
+import { openMasterPasswordDialog } from "./VaultDialogs";
 import { openModal } from "../state/ui";
 import { THEMES, getTheme } from "../terminal/themes";
 import { Modal } from "./Modal";
@@ -36,6 +38,7 @@ function PrefixCapture({ value, onChange }: { value: string; onChange: (v: strin
 
 function SettingsBody({ close }: { close: () => void }) {
   const st = useSettings();
+  const vaultMode = useVault((s) => s.mode);
   const preview = getTheme(st.theme).theme;
   return (
     <Modal title="Settings" onClose={close} width={560} footer={<>
@@ -102,6 +105,10 @@ function SettingsBody({ close }: { close: () => void }) {
           <input type="checkbox" checked={st.confirmOnClose} onChange={(e) => st.set({ confirmOnClose: e.target.checked })} />
           Confirm before closing panes / tabs with running shells
         </label>
+        <label className="check field--wide">
+          <input type="checkbox" checked={st.confirmMultilinePaste} onChange={(e) => st.set({ confirmMultilinePaste: e.target.checked })} />
+          Confirm before pasting several lines into a shell that would run them right away
+        </label>
         <label className="field">
           <span className="field__label">Right click in terminal</span>
           <select className="input" value={st.rightClick} onChange={(e) => st.set({ rightClick: e.target.value as "menu" | "paste" })}>
@@ -117,6 +124,34 @@ function SettingsBody({ close }: { close: () => void }) {
           <span className="field__label">Sidebar width</span>
           <input className="input" type="number" min={180} max={480} value={st.sidebarWidth} onChange={(e) => st.set({ sidebarWidth: Math.max(180, Math.min(480, Number(e.target.value) || 250)) })} />
         </label>
+
+        <h4 className="field--wide">Security</h4>
+        <div className="field field--wide">
+          <span className="field__label">Saved data (sessions, passwords, bookmarks, snippets, history)</span>
+          <div className="vault-setting">
+            <span>
+              {vaultMode === "password"
+                ? "Encrypted — unlocked with your master password (and Windows account)."
+                : "Encrypted — opens with your Windows account. No master password."}
+            </span>
+            <span className="vault-setting__actions">
+              {vaultMode === "password" ? (
+                <>
+                  <button type="button" className="btn btn--sm" onClick={() => openMasterPasswordDialog("change")}>
+                    Change…
+                  </button>
+                  <button type="button" className="btn btn--sm btn--ghost" onClick={() => openMasterPasswordDialog("remove")}>
+                    Remove…
+                  </button>
+                </>
+              ) : (
+                <button type="button" className="btn btn--sm btn--primary" onClick={() => openMasterPasswordDialog("set")}>
+                  Set master password…
+                </button>
+              )}
+            </span>
+          </div>
+        </div>
       </div>
     </Modal>
   );

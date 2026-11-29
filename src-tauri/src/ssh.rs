@@ -2,8 +2,9 @@
 //! Ed25519, ECDSA, RSA, PuTTY .ppk / agent), host-key verification against ~/.ssh/known_hosts,
 //! jump hosts (ProxyJump), and PTY shell channels.
 
+use std::borrow::Cow;
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
@@ -11,7 +12,7 @@ use std::time::Duration;
 use russh::client::{self, Handle, KeyboardInteractiveAuthResponse, Msg, Session};
 use russh::keys::agent::client::AgentClient;
 use russh::keys::agent::AgentIdentity;
-use russh::keys::{self, HashAlg, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
+use russh::keys::{self, Algorithm, HashAlg, PrivateKeyWithHashAlg, PublicKey, PublicKeyOrCertificate};
 use russh::{Channel, ChannelMsg, ChannelOpenFailure, Disconnect};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -48,6 +49,14 @@ struct HostKeyPrompt {
     key_type: String,
     fingerprint: String,
     status: &'static str,
+    /// key types on record for this host when status is "changed"
+    known_key_types: Vec<String>,
+}
+
+/// Rejects a channel the server opened although Hi-Way never asked for one.
+async fn refuse(reply: client::ChannelOpenHandle) -> Result<(), anyhow::Error> {
+    reply.reject(ChannelOpenFailure::AdministrativelyProhibited).await;
+    Ok(())
 }
 
 impl client::Handler for Client {
@@ -98,6 +107,71 @@ impl client::Handler for Client {
         Ok(())
     }
 
+    // russh's defaults *accept* every server-initiated channel below. Hi-Way never requests
+    // agent forwarding, X11, or streamlocal forwards, and a client has no business accepting
+    // session / direct-tcpip channels from a server — refuse them like OpenSSH does.
+    async fn server_channel_open_agent_forward(
+        &mut self,
+        _channel: Channel<Msg>,
+        reply: client::ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        refuse(reply).await
+    }
+
+    async fn server_channel_open_x11(
+        &mut self,
+        _channel: Channel<Msg>,
+        _originator_address: &str,
+        _originator_port: u32,
+        reply: client::ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        refuse(reply).await
+    }
+
+    async fn server_channel_open_session(
+        &mut self,
+        _channel: Channel<Msg>,
+        reply: client::ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        refuse(reply).await
+    }
+
+    async fn server_channel_open_direct_tcpip(
+        &mut self,
+        _channel: Channel<Msg>,
+        _host_to_connect: &str,
+        _port_to_connect: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        reply: client::ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        refuse(reply).await
+    }
+
+    async fn server_channel_open_forwarded_streamlocal(
+        &mut self,
+        _channel: Channel<Msg>,
+        _socket_path: &str,
+        reply: client::ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        refuse(reply).await
+    }
+
+    async fn server_channel_open_direct_streamlocal(
+        &mut self,
+        _channel: Channel<Msg>,
+        _socket_path: &str,
+        reply: client::ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        refuse(reply).await
+    }
+
     async fn disconnected(&mut self, reason: client::DisconnectReason<Self::Error>) -> Result<(), Self::Error> {
         let text = match &reason {
             client::DisconnectReason::ReceivedDisconnect(info) => format!("server closed the connection ({info:?})"),
@@ -115,18 +189,91 @@ fn known_hosts_path() -> Option<PathBuf> {
     dirs::home_dir().map(|h| h.join(".ssh").join("known_hosts"))
 }
 
+/// Same key for known_hosts purposes: ssh-rsa / rsa-sha2-256 / rsa-sha2-512 all name one RSA key.
+fn same_key_type(a: &Algorithm, b: &Algorithm) -> bool {
+    matches!((a, b), (Algorithm::Rsa { .. }, Algorithm::Rsa { .. })) || a == b
+}
+
+/// What known_hosts says about a presented host key.
+#[derive(Debug, PartialEq)]
+enum KnownHost {
+    Trusted,
+    /// no entry for this host at all
+    Unknown,
+    /// the host is on record, but with other key(s). Like OpenSSH, a key of a *different type*
+    /// also counts: otherwise a man-in-the-middle could present e.g. an RSA key for a host whose
+    /// Ed25519 key is known and get the mild "unknown host" prompt instead of the warning.
+    Mismatch { known_types: Vec<String> },
+    /// listed in an `@revoked` line: never acceptable
+    Revoked,
+}
+
+fn classify_host_key(host: &str, port: u16, key: &PublicKey, path: &Path) -> KnownHost {
+    if is_revoked(key, path) {
+        return KnownHost::Revoked;
+    }
+    // Err only for a matching entry russh cannot parse — the user's own file, not attacker-reachable.
+    let Ok(entries) = keys::known_hosts::known_host_keys_path(host, port, path) else {
+        return KnownHost::Unknown;
+    };
+    if entries.iter().any(|(_, k)| k.key_data() == key.key_data()) {
+        return KnownHost::Trusted;
+    }
+    if entries.is_empty() {
+        return KnownHost::Unknown;
+    }
+    let mut known_types: Vec<String> = entries.iter().map(|(_, k)| k.algorithm().as_str().to_string()).collect();
+    known_types.sort();
+    known_types.dedup();
+    KnownHost::Mismatch { known_types }
+}
+
+/// `@revoked <hosts> <type> <base64>` lines (OpenSSH): such a key must never be accepted.
+/// russh's known_hosts parser skips marker lines, so check them here (for any host).
+fn is_revoked(key: &PublicKey, path: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else { return false };
+    text.lines().any(|l| {
+        let mut f = l.split_whitespace();
+        f.next() == Some("@revoked")
+            && f.nth(2).and_then(|b64| keys::parse_public_key_base64(b64).ok()).is_some_and(|k| k.key_data() == key.key_data())
+    })
+}
+
+/// Host-key algorithms to negotiate with `host`: the key types already in known_hosts first
+/// (what OpenSSH does). A server we know by its RSA key then proves itself with that key
+/// instead of offering a new Ed25519 key we would have to prompt about.
+fn host_key_preference(host: &str, port: u16) -> Option<Vec<Algorithm>> {
+    let known: Vec<Algorithm> = keys::known_hosts::known_host_keys_path(host, port, known_hosts_path()?)
+        .ok()?
+        .into_iter()
+        .map(|(_, k)| k.algorithm())
+        .collect();
+    if known.is_empty() {
+        return None;
+    }
+    let (mut first, rest): (Vec<Algorithm>, Vec<Algorithm>) = russh::Preferred::DEFAULT
+        .key
+        .iter()
+        .cloned()
+        .partition(|a| known.iter().any(|k| same_key_type(k, a)));
+    first.extend(rest);
+    Some(first)
+}
+
 async fn verify_host_key(app: &AppHandle, host: &str, port: u16, key: &PublicKey) -> anyhow::Result<bool> {
     let path = known_hosts_path().ok_or_else(|| anyhow::anyhow!("cannot locate home directory"))?;
     let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
+    let status = classify_host_key(host, port, key, &path);
+    if status == KnownHost::Revoked {
+        anyhow::bail!("the host key of {host}:{port} ({fingerprint}) is marked @revoked in {}", path.display());
+    }
     let session_key = (host.to_string(), port, fingerprint.clone());
-    if app.state::<AppState>().accepted_host_keys.lock().unwrap().contains(&session_key) {
+    if status == KnownHost::Trusted || app.state::<AppState>().accepted_host_keys.lock().unwrap().contains(&session_key) {
         return Ok(true);
     }
-    let (status, changed_line) = match keys::check_known_hosts_path(host, port, key, &path) {
-        Ok(true) => return Ok(true),
-        Ok(false) => ("unknown", None),
-        Err(keys::Error::KeyChanged { line }) => ("changed", Some(line)),
-        Err(_) => ("unknown", None),
+    let (status_str, known_key_types) = match &status {
+        KnownHost::Mismatch { known_types } => ("changed", known_types.clone()),
+        _ => ("unknown", vec![]),
     };
 
     let request_id = uuid::Uuid::new_v4().to_string();
@@ -140,7 +287,8 @@ async fn verify_host_key(app: &AppHandle, host: &str, port: u16, key: &PublicKey
             port,
             key_type: key.algorithm().as_str().to_string(),
             fingerprint,
-            status,
+            status: status_str,
+            known_key_types,
         },
     )?;
 
@@ -156,24 +304,70 @@ async fn verify_host_key(app: &AppHandle, host: &str, port: u16, key: &PublicKey
     }
     app.state::<AppState>().accepted_host_keys.lock().unwrap().insert(session_key);
     if decision.remember {
-        if let Some(line) = changed_line {
-            remove_known_hosts_line(&path, line)?;
-        }
-        keys::known_hosts::learn_known_hosts_path(host, port, key, &path)?;
+        remember_host_key(host, port, key, &path)?;
     }
     Ok(true)
 }
 
-/// Removes a 1-based line from known_hosts (used when the user accepts a changed key).
-fn remove_known_hosts_line(path: &PathBuf, line: usize) -> anyhow::Result<()> {
-    let text = std::fs::read_to_string(path)?;
-    let kept: Vec<&str> = text
-        .split_inclusive('\n')
-        .enumerate()
-        .filter(|(i, _)| i + 1 != line)
-        .map(|(_, l)| l)
+/// Records `key` for host:port, replacing entries for the same host holding a different key
+/// of the same type (other key types stay, as with OpenSSH's UpdateHostKeys).
+/// The file is rewritten atomically (temp file + rename) so a crash can't truncate it.
+fn remember_host_key(host: &str, port: u16, key: &PublicKey, path: &Path) -> anyhow::Result<()> {
+    let stale: Vec<usize> = keys::known_hosts::known_host_keys_path(host, port, path)?
+        .into_iter()
+        .filter(|(_, k)| same_key_type(&k.algorithm(), &key.algorithm()) && k.key_data() != key.key_data())
+        .map(|(line, _)| line)
         .collect();
-    std::fs::write(path, kept.concat())?;
+    if stale.is_empty() {
+        keys::known_hosts::learn_known_hosts_path(host, port, key, path)?;
+        return Ok(());
+    }
+    let text = std::fs::read_to_string(path)?;
+    let mut out = without_known_hosts_lines(&text, &stale);
+    if !out.is_empty() && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    let entry = if port == 22 { host.to_string() } else { format!("[{host}]:{port}") };
+    out.push_str(&format!("{entry} {}\n", key.to_openssh()?));
+    let tmp = path.with_extension("hiway-tmp");
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(out.as_bytes())?;
+        f.sync_all()?; // on disk before the rename, or a power cut can leave known_hosts empty
+    }
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// Drops known_hosts entries by the line numbers russh's `known_host_keys_path` reports.
+/// Those numbers do NOT count comment lines (lines starting with '#'), so they can't be used
+/// as plain file line numbers — doing so deletes the wrong host's entry.
+fn without_known_hosts_lines(text: &str, russh_lines: &[usize]) -> String {
+    let mut n = 0;
+    text.split_inclusive('\n')
+        .filter(|l| {
+            if l.starts_with('#') {
+                return true;
+            }
+            n += 1;
+            !russh_lines.contains(&n)
+        })
+        .collect()
+}
+
+/// Rejects host names that could inject entries into known_hosts (whitespace, newlines,
+/// known_hosts pattern syntax) or otherwise aren't a host name / IPv4 / IPv6 address.
+fn validate_target(p: &SessionProfile) -> Result<(), String> {
+    let ok_host = !p.host.is_empty()
+        && p.host.len() <= 253
+        && p.host.chars().all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | ':' | '%'));
+    if !ok_host {
+        return Err(format!("{:?} is not a valid host name or IP address", p.host));
+    }
+    if p.username.chars().any(|c| c.is_control()) {
+        return Err("the user name contains control characters".into());
+    }
     Ok(())
 }
 
@@ -187,7 +381,8 @@ pub struct ConnInfo {
     pub session_id: Option<String>,
 }
 
-#[derive(Deserialize, Debug)]
+/// Carries the password / passphrase: deliberately not `Debug`, so it can't end up in a log.
+#[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConnectRequest {
     pub session_id: Option<String>,
@@ -202,8 +397,8 @@ struct Secrets {
     passphrase: Option<String>,
 }
 
-fn config() -> Arc<client::Config> {
-    Arc::new(client::Config {
+fn config(host: &str, port: u16) -> Arc<client::Config> {
+    let mut cfg = client::Config {
         keepalive_interval: Some(Duration::from_secs(30)),
         keepalive_max: 3,
         inactivity_timeout: None,
@@ -211,8 +406,14 @@ fn config() -> Arc<client::Config> {
         // 16 MiB per-channel window (default 2 MiB caps SFTP throughput at ~2 MiB per round trip)
         window_size: 16 * 1024 * 1024,
         ..Default::default()
-    })
+    };
+    if let Some(order) = host_key_preference(host, port) {
+        cfg.preferred.key = Cow::Owned(order);
+    }
+    Arc::new(cfg)
 }
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 
 fn conn_err(e: anyhow::Error) -> String {
     let s = format!("{e:#}");
@@ -234,6 +435,7 @@ fn establish<'a>(
     depth: u8,
 ) -> BoxFut<'a, Result<Arc<Conn>, String>> {
     Box::pin(async move {
+        validate_target(profile)?;
         let conn_id = uuid::Uuid::new_v4().to_string();
         let routes: RemoteRoutes = Default::default();
         let handler = Client {
@@ -267,12 +469,16 @@ fn establish<'a>(
                 .channel_open_direct_tcpip(profile.host.clone(), profile.port as u32, "127.0.0.1", 0)
                 .await
                 .map_err(|e| format!("jump host could not reach {}:{}: {e}", profile.host, profile.port))?;
-            let h = client::connect_stream(config(), ch.into_stream(), handler).await.map_err(conn_err)?;
+            let cfg = config(&profile.host, profile.port);
+            let h = tokio::time::timeout(CONNECT_TIMEOUT, client::connect_stream(cfg, ch.into_stream(), handler))
+                .await
+                .map_err(|_| format!("SSH handshake with {}:{} timed out", profile.host, profile.port))?
+                .map_err(conn_err)?;
             (h, Some(jconn))
         } else {
             let h = tokio::time::timeout(
-                Duration::from_secs(20),
-                client::connect(config(), (profile.host.as_str(), profile.port), handler),
+                CONNECT_TIMEOUT,
+                client::connect(config(&profile.host, profile.port), (profile.host.as_str(), profile.port), handler),
             )
             .await
             .map_err(|_| format!("connection to {}:{} timed out", profile.host, profile.port))?
@@ -362,13 +568,16 @@ async fn authenticate(h: &mut Handle<Client>, p: &SessionProfile, s: &Secrets) -
                 PwOutcome::Wrong => Err(format!("{AUTH_REQUIRED}password:Wrong password for {user}@{}", p.host)),
                 // re-prompting can't help here, so this is a plain error
                 PwOutcome::NotAllowed(allowed) => Err(format!(
-                    "{}@{} does not accept password logins (server allows: {allowed}).{} Use a key instead,                      or enable PasswordAuthentication in the server's sshd_config.",
+                    "{}@{} does not accept password logins (server allows: {allowed}).{} Use a key instead, or enable PasswordAuthentication in the server's sshd_config.",
                     user,
                     p.host,
                     if user == "root" { " Root password logins are often disabled (PermitRootLogin prohibit-password)." } else { "" }
                 )),
                 PwOutcome::Partial(next) => Err(format!(
                     "Password accepted, but the server requires additional authentication ({next}) — not supported yet"
+                )),
+                PwOutcome::Prompt(prompt) => Err(format!(
+                    "The server asks for more than a password ({prompt:?}) — interactive two-factor prompts are not supported yet"
                 )),
             }
         }
@@ -384,6 +593,8 @@ enum PwOutcome {
     NotAllowed(String),
     /// accepted, but more factors are needed (2FA); lists the next methods
     Partial(String),
+    /// keyboard-interactive asked for something other than the password (e.g. an OTP code)
+    Prompt(String),
 }
 
 fn method_list(m: &russh::MethodSet) -> String {
@@ -411,12 +622,16 @@ async fn try_password(h: &mut Handle<Client>, user: &str, pw: &str) -> Result<Pw
             PwOutcome::NotAllowed(method_list(&methods))
         });
     }
-    // Many servers only allow keyboard-interactive; answer every prompt with the password.
+    // Many servers only allow keyboard-interactive. Answer the password prompt with the password
+    // — exactly once, and only a single hidden-input prompt: never echo-on prompts or follow-up
+    // rounds (2FA / OTP codes, "Username:"), where the password would land in a wrong field and
+    // possibly in the server's logs.
     let mut resp = h
         .authenticate_keyboard_interactive_start(user, None::<String>)
         .await
         .map_err(es)?;
-    for _ in 0..5 {
+    let mut sent = false;
+    for _ in 0..8 {
         match resp {
             KeyboardInteractiveAuthResponse::Success => return Ok(PwOutcome::Ok),
             KeyboardInteractiveAuthResponse::Failure { partial_success: true, remaining_methods } => {
@@ -424,7 +639,14 @@ async fn try_password(h: &mut Handle<Client>, user: &str, pw: &str) -> Result<Pw
             }
             KeyboardInteractiveAuthResponse::Failure { .. } => return Ok(PwOutcome::Wrong),
             KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => {
-                let answers = prompts.iter().map(|_| pw.to_string()).collect();
+                let answers = match prompts.as_slice() {
+                    [] => vec![], // informational round, nothing to answer
+                    [p] if !p.echo && !sent => {
+                        sent = true;
+                        vec![pw.to_string()]
+                    }
+                    [p, ..] => return Ok(PwOutcome::Prompt(p.prompt.trim().to_string())),
+                };
                 resp = h.authenticate_keyboard_interactive_respond(answers).await.map_err(es)?;
             }
         }
@@ -677,4 +899,107 @@ pub fn term_close(state: State<'_, AppState>, term_id: String) -> Result<(), Str
         let _ = t.tx.send(TermCmd::Close);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(alg: &str) -> PublicKey {
+        crate::keys::generate_private(alg).unwrap().public_key().clone()
+    }
+
+    fn line(host: &str, k: &PublicKey) -> String {
+        format!("{host} {}\n", k.to_openssh().unwrap())
+    }
+
+    fn temp_known_hosts(text: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("hiway-kh-{}", uuid::Uuid::new_v4()));
+        std::fs::write(&p, text).unwrap();
+        p
+    }
+
+    #[test]
+    fn host_key_classification() {
+        let ed = key("ed25519");
+        let ec = key("ecdsa-p256");
+        let other_ed = key("ed25519");
+        let p = temp_known_hosts(&format!("{}{}", line("a.example", &ed), line("[b.example]:2222", &ed)));
+
+        assert_eq!(classify_host_key("a.example", 22, &ed, &p), KnownHost::Trusted);
+        assert_eq!(classify_host_key("b.example", 2222, &ed, &p), KnownHost::Trusted);
+        assert_eq!(classify_host_key("c.example", 22, &ed, &p), KnownHost::Unknown);
+        // same type, different key: changed
+        assert!(matches!(classify_host_key("a.example", 22, &other_ed, &p), KnownHost::Mismatch { .. }));
+        // MITM presenting a *different key type* must also be flagged, not reported as "unknown"
+        match classify_host_key("a.example", 22, &ec, &p) {
+            KnownHost::Mismatch { known_types } => assert_eq!(known_types, ["ssh-ed25519"]),
+            other => panic!("type switch not detected: {other:?}"),
+        }
+        std::fs::remove_file(&p).unwrap();
+    }
+
+    #[test]
+    fn revoked_keys_are_refused() {
+        let ed = key("ed25519");
+        let p = temp_known_hosts(&format!("@revoked * {}\n{}", ed.to_openssh().unwrap(), line("a.example", &ed)));
+        assert_eq!(classify_host_key("a.example", 22, &ed, &p), KnownHost::Revoked);
+        std::fs::remove_file(&p).unwrap();
+    }
+
+    #[test]
+    fn replacing_a_changed_key_removes_the_right_line() {
+        let other = key("ed25519");
+        let old = key("ed25519");
+        let new = key("ed25519");
+        let ec = key("ecdsa-p256");
+        let text = format!(
+            "# managed by ops\n# second comment\n{}{}{}",
+            line("other.example", &other),
+            line("target.example", &old),
+            line("target.example", &ec),
+        );
+        let p = temp_known_hosts(&text);
+        // russh numbers entries without counting comment lines: target is "line 2", not file line 4.
+        let reported = keys::known_hosts::known_host_keys_path("target.example", 22, &p).unwrap();
+        assert_eq!(reported[0].0, 2);
+
+        remember_host_key("target.example", 22, &new, &p).unwrap();
+        let after = std::fs::read_to_string(&p).unwrap();
+        assert!(after.starts_with("# managed by ops\n# second comment\n"));
+        assert!(after.contains(&line("other.example", &other)), "deleted another host's key:\n{after}");
+        assert!(!after.contains(&old.to_openssh().unwrap()), "stale key kept:\n{after}");
+        assert!(after.contains(&line("target.example", &ec)), "other key type should stay");
+        assert!(after.ends_with(&line("target.example", &new)));
+        assert_eq!(classify_host_key("target.example", 22, &new, &p), KnownHost::Trusted);
+        std::fs::remove_file(&p).unwrap();
+    }
+
+    #[test]
+    fn known_hosts_algorithms_are_preferred() {
+        let rsa = vec![Algorithm::Rsa { hash: None }];
+        let (first, _): (Vec<Algorithm>, Vec<Algorithm>) = russh::Preferred::DEFAULT
+            .key
+            .iter()
+            .cloned()
+            .partition(|a| rsa.iter().any(|k| same_key_type(k, a)));
+        assert_eq!(first.len(), 3); // rsa-sha2-512, rsa-sha2-256, ssh-rsa
+        assert!(!same_key_type(&Algorithm::Ed25519, &Algorithm::Rsa { hash: None }));
+    }
+
+    fn profile(host: &str, user: &str) -> SessionProfile {
+        serde_json::from_value(json!({"id": "x", "name": "x", "host": host, "username": user, "auth": "password"})).unwrap()
+    }
+
+    #[test]
+    fn targets_are_validated() {
+        for ok in ["example.com", "10.0.0.5", "::1", "fe80::1%eth0", "my_host-01.lan", "bücher.de"] {
+            assert!(validate_target(&profile(ok, "root")).is_ok(), "{ok}");
+        }
+        for bad in ["", "evil.com ssh-ed25519 AAAA", "a\ngithub.com", "*.example.com", "a,b", "|1|x", "[::1]:22", "host;id"] {
+            assert!(validate_target(&profile(bad, "root")).is_err(), "{bad:?}");
+        }
+        assert!(validate_target(&profile("ok", "user@AD.CORP")).is_ok());
+        assert!(validate_target(&profile("ok", "a\nb")).is_err());
+    }
 }

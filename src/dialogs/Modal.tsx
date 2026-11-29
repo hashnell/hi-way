@@ -47,6 +47,7 @@ export function confirmDialog(opts: {
   title: string;
   message: ReactNode;
   confirmLabel?: string;
+  cancelLabel?: string;
   danger?: boolean;
 }): Promise<boolean> {
   return new Promise((resolve) => {
@@ -64,7 +65,7 @@ export function confirmDialog(opts: {
             footer={
               <>
                 <button className="btn" onClick={() => done(false)}>
-                  Cancel
+                  {opts.cancelLabel ?? "Cancel"}
                 </button>
                 <button className={cls("btn", opts.danger ? "btn--danger" : "btn--primary")} data-autofocus onClick={() => done(true)}>
                   {opts.confirmLabel ?? "OK"}

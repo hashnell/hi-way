@@ -38,6 +38,10 @@ hex = "0.4.3"
 sha2 = "0.11.1"
 rand = "0.10"
 trash = "5"
+portable-pty = "0.9.0"
+argon2 = "0.6"
+chacha20poly1305 = "0.11"
+zeroize = "1"
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
@@ -49,7 +53,7 @@ panic = "abort"
 strip = true
 
 [target."cfg(windows)".dependencies]
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_System_Memory"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Memory", "Win32_System_Threading"] }
 
 # Keep debug builds small (disk space is tight): line tables for our crate, no debuginfo for deps.
 [profile.dev]
@@ -57,3 +61,10 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+# Argon2 (master password) is unbearably slow unoptimized; build it fast even in dev.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3

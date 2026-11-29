@@ -17,7 +17,7 @@ Grab the latest `Hi-Way_*_x64-setup.exe` from the [Releases page](../../releases
 - **Tabbed SSH terminals** with **tmux-style split panes** (prefix `Ctrl+B`): `%` / `"` split, arrows move focus, `z` zoom, `x` close, `c` new tab, `n`/`p` switch tabs, `s` broadcast input to every pane in a tab, `f` open SFTP
 - **Session manager**: folders, search, colour tags, jump hosts (ProxyJump), startup command, per-session terminal theme/font
 - **Authentication**: password, keyboard-interactive, private keys (**Ed25519**, ECDSA, RSA; OpenSSH, PEM and PuTTY `.ppk`, passphrase-protected), SSH agent (Windows OpenSSH agent / Pageant)
-- **Secrets** are encrypted with Windows DPAPI (bound to your Windows account) and never sent to the UI
+- **Encrypted vault**: sessions, saved passwords, SFTP bookmarks, snippets and quick-connect history live in one encrypted file, unlocked by your Windows account (DPAPI) and optionally a **master password** (Argon2id); saved passwords are never sent to the UI
 - **Host-key verification** against `~/.ssh/known_hosts` (shared with OpenSSH), with SHA256 fingerprints and loud warnings on changed keys
 - **SFTP**: dual-pane local/remote browser, drag-and-drop (also from Explorer), recursive upload/download with progress, cancel, rename, delete, chmod, new folder; local deletes go to the Recycle Bin
 - **Port forwarding**: local (`-L`), remote (`-R`), dynamic SOCKS4/5 (`-D`), auto-start per session
@@ -62,7 +62,8 @@ It provides a small test shell (`help`), SFTP over a sandbox folder, and direct/
 src/                 React UI (api.ts = the frontend↔backend contract)
 src-tauri/src/
   ssh.rs             connections, auth, host keys, jump hosts, PTY terminals
-  store.rs           saved sessions (%APPDATA%\Hi-Way\sessions.json) + DPAPI secrets
+  vault.rs           encrypted vault (%APPDATA%\Hi-Way\vault.dat): DPAPI + optional master password
+  store.rs           saved sessions + folders (kept in the vault)
   keys.rs            key generation / inspection / install
   sftp.rs            SFTP + local filesystem
   forward.rs         -L / -R / -D forwarding

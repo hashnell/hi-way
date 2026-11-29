@@ -1,12 +1,14 @@
 // Global keyboard handling: tmux-style prefix + direct shortcuts.
 // Registered on window in the capture phase so consumed keys never reach xterm.
 import { showKeyHelp } from "../dialogs/KeyHelp";
+import { openSnippetManager } from "../dialogs/SnippetDialogs";
 import { copySelection, focusTerm, pasteInto, sendInput } from "../terminal/registry";
 import { closePaneAction, closeTabAction, renameTabAction } from "./actions";
 import { getActiveTab, getApp, getFocusedPane } from "./app";
 import { duplicateTab, openSftp } from "./connect";
 import { comboLiteral, getSettings, matchCombo, parseCombo } from "./settings";
 import { anyModalOpen, useUi } from "./ui";
+import { vaultOpen } from "./vault";
 
 const MODIFIERS = new Set(["Control", "Shift", "Alt", "Meta", "AltGraph", "CapsLock", "OS"]);
 
@@ -144,6 +146,9 @@ function handleDirect(e: KeyboardEvent): boolean {
       case "KeyZ":
         app.toggleZoom();
         return true;
+      case "KeyS":
+        openSnippetManager();
+        return true;
     }
   }
   if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
@@ -163,6 +168,7 @@ function handleDirect(e: KeyboardEvent): boolean {
 
 function onKeyDown(e: KeyboardEvent) {
   if (e.isComposing) return;
+  if (!vaultOpen() && !anyModalOpen()) return; // the unlock screen: no app shortcuts
   if (anyModalOpen()) {
     if (e.key === "Escape") {
       const ui = useUi.getState();

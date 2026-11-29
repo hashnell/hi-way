@@ -18,6 +18,35 @@ export function localSep(p: string): "\\" | "/" {
   return p.includes("\\") || /^[A-Za-z]:/.test(p) ? "\\" : "/";
 }
 
+const RESERVED = /^(con|prn|aux|nul|conin\$|conout\$|com[0-9¹²³]|lpt[0-9¹²³])$/i;
+
+/**
+ * Invisible characters that reorder how text is displayed: with U+202E (RIGHT-TO-LEFT OVERRIDE),
+ * "invoice‮fdp.exe" shows as "invoiceexe.pdf". Same set as `is_bidi_control` in sftp.rs.
+ */
+const BIDI_CONTROLS = /[؜‎‏‪-‮⁦-⁩]/g;
+
+/** A (server-supplied) file name for display: bidi controls are shown as "�" instead of reordering it. */
+export function displayName(name: string): string {
+  return name.replace(BIDI_CONTROLS, "�");
+}
+
+/**
+ * A remote file name (from the possibly malicious server) as one harmless local path
+ * component, or null if it can never be a legitimate POSIX file name.
+ * Blocks `..\..\x`, `C:\x`, `\\host\share`, `a:stream`, device names, trailing dots.
+ * Keep in sync with `safe_local_name` in src-tauri/src/sftp.rs (the backend re-checks).
+ */
+export function safeLocalName(name: string): string | null {
+  if (!name || name === "." || name === ".." || name.includes("/") || name.includes("\0")) return null;
+  // eslint-disable-next-line no-control-regex
+  let out = name.replace(/[<>:"\\|?*\u0000-\u001f\u007f-\u009f]/g, "_").replace(BIDI_CONTROLS, "_");
+  const keep = out.replace(/[. ]+$/, "").length;
+  out = out.slice(0, keep) + "_".repeat(out.length - keep);
+  if (RESERVED.test(out.split(".")[0].replace(/ +$/, ""))) out = "_" + out;
+  return out;
+}
+
 export function localJoin(dir: string, name: string): string {
   const sep = localSep(dir);
   return dir.endsWith(sep) || dir.endsWith("/") ? dir + name : dir + sep + name;
@@ -75,6 +104,45 @@ export function crumbs(p: string, local: boolean): Crumb[] {
     }
   });
   return out;
+}
+
+export interface PathSteps {
+  /** levels to go up first */
+  ups: number;
+  /** then folder names to go down into */
+  downs: string[];
+}
+
+/**
+ * How to get from `from` to `to` as "up N levels, then into a/b/c", or null when they don't
+ * share a root (different drive letters / shares). Windows paths compare case-insensitively.
+ */
+export function pathSteps(from: string, to: string, local: boolean): PathSteps | null {
+  const a = crumbs(from, local);
+  const b = crumbs(to, local);
+  if (!a.length || !b.length) return null;
+  const win = local && localSep(from) === "\\";
+  const same = (x: string, y: string) => (win ? x.toLowerCase() === y.toLowerCase() : x === y);
+  if (!same(a[0].path, b[0].path)) return null;
+  let k = 1;
+  while (k < a.length && k < b.length && same(a[k].label, b[k].label)) k++;
+  return { ups: a.length - k, downs: b.slice(k).map((c) => c.label) };
+}
+
+/**
+ * Applies steps to `base` on the other side. Names going to the local side are made safe the
+ * same way downloads are; null when the steps can't be applied (above the root, unsafe name).
+ */
+export function applySteps(base: string, steps: PathSteps, toLocal: boolean): string | null {
+  let p: string | null = base;
+  for (let i = 0; i < steps.ups && p; i++) p = toLocal ? localParent(p) : posixParent(p);
+  if (!p) return null;
+  for (const name of steps.downs) {
+    const n = toLocal ? safeLocalName(name) : name;
+    if (!n) return null;
+    p = toLocal ? localJoin(p, n) : posixJoin(p, n);
+  }
+  return p;
 }
 
 /** "drwxr-xr-x" → "755" (also handles setuid/sticky letters). */

@@ -25,6 +25,7 @@ export interface Transfer {
 
 const MAX_CONCURRENT = 2;
 const doneHooks = new Map<string, () => void>();
+const failHooks = new Map<string, () => void>();
 const samples = new Map<string, { t: number; b: number; lastFlush: number }>();
 
 interface TransferState {
@@ -42,9 +43,12 @@ const get = () => useTransfers.getState();
 export function enqueueTransfer(
   t: Pick<Transfer, "paneId" | "sftpId" | "dir" | "name" | "src" | "dst">,
   onDone?: () => void,
+  /** called when the transfer fails or is cancelled */
+  onFail?: () => void,
 ): string {
   const id = uuid();
   if (onDone) doneHooks.set(id, onDone);
+  if (onFail) failHooks.set(id, onFail);
   useTransfers.setState((s) => ({
     items: [...s.items, { ...t, id, bytes: 0, total: 0, currentFile: "", status: "queued", speed: 0 }],
   }));
@@ -100,9 +104,11 @@ function run(t: Transfer) {
         get().patch(t.id, { status: "error", error: msg, endedAt: Date.now() });
         toast.error(`${t.dir === "down" ? "Download" : "Upload"} of ${t.name} failed`, msg);
       }
+      failHooks.get(t.id)?.();
     })
     .finally(() => {
       doneHooks.delete(t.id);
+      failHooks.delete(t.id);
       samples.delete(t.id);
       pump();
     });
@@ -114,6 +120,8 @@ export function cancelTransfer(id: string) {
   if (t.status === "queued") {
     get().patch(id, { status: "cancelled", endedAt: Date.now() });
     doneHooks.delete(id);
+    failHooks.get(id)?.();
+    failHooks.delete(id);
   } else if (t.status === "running") {
     transferCancel(id).catch((e) => toast.error("Cancel failed", e));
   }

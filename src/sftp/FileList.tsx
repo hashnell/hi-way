@@ -4,7 +4,7 @@ import { Icon } from "../components/Icon";
 import { type DragPayload, beginDrag, useDropTarget } from "../lib/dnd";
 import { cls, formatBytes, formatMtime } from "../lib/util";
 import { type MenuItem, showMenu } from "../state/ui";
-import { crumbs } from "./paths";
+import { crumbs, displayName } from "./paths";
 import type { Browser } from "./useBrowser";
 
 export type Side = "local" | "remote";
@@ -32,7 +32,11 @@ export interface FileListProps {
   onMkdir?: () => void;
   transferLabel: string;
   onTransfer: (sel: FileEntry[]) => void;
+  /** transfer to the other side, then delete the originals (F6) */
+  onMove?: (sel: FileEntry[]) => void;
   dropAttr?: Record<string, string>;
+  /** extra toolbar buttons, shown before the transfer button */
+  tools?: ReactNode;
 }
 
 export function FileList(p: FileListProps) {
@@ -179,9 +183,23 @@ export function FileList(p: FileListProps) {
           p.onRename(rows[idx]);
         }
         break;
+      // WinSCP Commander keys: F5 copies the selection to the other side (or refreshes when
+      // nothing is selected), F6 moves it
       case "F5":
         ev.preventDefault();
-        void browser.refresh();
+        if (selected.size) p.onTransfer(selEntries());
+        else void browser.refresh();
+        break;
+      case "F6":
+        ev.preventDefault();
+        if (selected.size && p.onMove) p.onMove(selEntries());
+        break;
+      case "r":
+      case "R":
+        if (ev.ctrlKey && !ev.shiftKey && !ev.altKey) {
+          ev.preventDefault();
+          void browser.refresh();
+        }
         break;
       case "a":
         if (ev.ctrlKey || ev.metaKey) {
@@ -245,7 +263,7 @@ export function FileList(p: FileListProps) {
         <button className="icon-btn" title="Home" onClick={p.onHome}>
           <Icon name="home" size={14} />
         </button>
-        <button className="icon-btn" title="Refresh (F5)" onClick={() => void browser.refresh()}>
+        <button className="icon-btn" title="Refresh (Ctrl+R, or F5 with nothing selected)" onClick={() => void browser.refresh()}>
           <Icon name="refresh" size={14} />
         </button>
         {p.onMkdir && (
@@ -253,11 +271,12 @@ export function FileList(p: FileListProps) {
             <Icon name="folderPlus" size={14} />
           </button>
         )}
+        {p.tools}
         <button
           className="btn btn--sm fl-transfer"
           disabled={!selected.size}
           onClick={() => p.onTransfer(selEntries())}
-          title={p.transferLabel}
+          title={`${p.transferLabel} (F5)`}
         >
           <Icon name={side === "local" ? "upload" : "download"} size={13} /> <span className="fl-transfer__label">{p.transferLabel}</span>
         </button>
@@ -392,9 +411,9 @@ function Row(props: {
         })
       }
     >
-      <div className="fl-c-name" title={e.name}>
+      <div className="fl-c-name" title={displayName(e.name)}>
         <Icon name={e.isDir ? "folder" : "file"} size={14} className={e.isDir ? "ic-dir" : "ic-file"} />
-        <span className="fl-name">{e.name}</span>
+        <span className="fl-name">{displayName(e.name)}</span>
         {e.isSymlink && <span className="fl-link">↪</span>}
       </div>
       <div className="fl-c-size">{e.isDir ? "" : formatBytes(e.size)}</div>

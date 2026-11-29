@@ -77,6 +77,8 @@ export interface HostKeyPrompt {
   keyType: string;
   fingerprint: string; // SHA256:...
   status: "unknown" | "changed";
+  /** key types on record for this host (status "changed"); may differ from keyType */
+  knownKeyTypes?: string[];
 }
 
 export interface FileEntry {
@@ -109,6 +111,32 @@ export interface ActiveForward {
 
 /** Error strings starting with this prefix mean: ask the user for a password/passphrase and retry. */
 export const AUTH_REQUIRED = "AUTH_REQUIRED:";
+
+// ───────────────────────── Vault (encrypted storage) ─────────────────────────
+
+/** "windows" = opens with the Windows account; "password" = also needs the master password. */
+export type VaultMode = "windows" | "password";
+
+export interface VaultStatus {
+  state: "new" | "locked" | "unlocked";
+  mode: VaultMode | null;
+}
+
+/** Lists the UI keeps in the vault. */
+export type VaultItemKind = "bookmarks" | "snippets" | "quickHistory";
+
+/** Current state; a Windows-account vault is opened on the spot. */
+export const vaultStatus = () => invoke<VaultStatus>("vault_status");
+/** Creates an empty vault; no password = Windows account only. */
+export const vaultCreate = (password: string | null) => invoke<VaultStatus>("vault_create", { password });
+export const vaultUnlock = (password: string) => invoke<VaultStatus>("vault_unlock", { password });
+/** Sets / changes (`next` = string) or removes (`next` = null) the master password. */
+export const vaultSetPassword = (current: string | null, next: string | null) =>
+  invoke<VaultStatus>("vault_set_password", { current, new: next });
+/** Moves an unopenable vault aside and starts a new, empty one. */
+export const vaultReset = () => invoke<VaultStatus>("vault_reset");
+export const vaultGetItems = (kind: VaultItemKind) => invoke<unknown[]>("vault_get_items", { kind });
+export const vaultSetItems = (kind: VaultItemKind, items: unknown[]) => invoke<void>("vault_set_items", { kind, items });
 
 // ───────────────────────── Session store ─────────────────────────
 
@@ -173,6 +201,22 @@ export const termOpen = async (
   return invoke<string>("term_open", { connId, cols, rows, runStartup, onData: ch });
 };
 
+export interface LocalShell {
+  id: string;
+  name: string;
+  path: string;
+}
+
+/** Shells available on this PC, best first. */
+export const localShells = () => invoke<LocalShell[]>("local_shells");
+
+/** Starts a local shell in a pseudo-console. Uses term_write / term_resize / term_close / term-exit like SSH shells. */
+export const localTermOpen = async (shellId: string, cols: number, rows: number, onData: (bytes: Uint8Array) => void) => {
+  const ch = new Channel<ArrayBuffer | number[]>();
+  ch.onmessage = (m) => onData(m instanceof ArrayBuffer ? new Uint8Array(m) : new Uint8Array(m));
+  return invoke<string>("local_term_open", { shellId, cols, rows, onData: ch });
+};
+
 export const termWrite = (termId: string, data: string) => invoke<void>("term_write", { termId, data });
 
 export const termResize = (termId: string, cols: number, rows: number) =>
@@ -232,6 +276,17 @@ export const localMkdir = (path: string) => invoke<void>("local_mkdir", { path }
 export const localRename = (from: string, to: string) => invoke<void>("local_rename", { from, to });
 /** Moves local entries to the Recycle Bin (recoverable). */
 export const localRemove = (paths: string[]) => invoke<void>("local_remove", { paths });
+/** A fresh private temp path for editing a remote file called `name`. */
+export const editTempFile = (name: string) => invoke<string>("edit_temp_file", { name });
+/** Deletes the temp folder of a path from editTempFile. */
+export const editTempCleanup = (path: string) => invoke<void>("edit_temp_cleanup", { path });
+/** Last-modified time (ms) of a local file, or null if it is gone. */
+export const localMtime = (path: string) => invoke<number | null>("local_mtime", { path });
+/** Opens a local file in Notepad (Windows) / the default text editor. */
+export const openInEditor = (path: string) => invoke<void>("open_in_editor", { path });
+
+/** Permanently deletes one local file or folder tree (no Recycle Bin). */
+export const localDeletePermanent = (path: string) => invoke<void>("local_delete_permanent", { path });
 
 // ───────────────────────── Port forwarding ─────────────────────────
 

@@ -129,7 +129,7 @@ function PaneFrame({ paneId, tab, focused, visible, multi }: { paneId: string; t
           <button className="icon-btn" title='Split stacked (Prefix ")' disabled={!live} onClick={() => getApp().splitFocused("col", "terminal", paneId)}>
             <Icon name="splitCol" size={14} />
           </button>
-          {pane.kind === "terminal" && (
+          {pane.kind === "terminal" && !conn?.local && (
             <button className="icon-btn" title="Open SFTP beside (Prefix f)" disabled={!live} onClick={() => openSftp({ paneId })}>
               <Icon name="files" size={14} />
             </button>

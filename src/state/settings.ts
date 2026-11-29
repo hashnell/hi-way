@@ -11,6 +11,8 @@ export interface Settings {
   rightClick: "menu" | "paste";
   prefixKey: string; // e.g. "Ctrl+B"
   confirmOnClose: boolean;
+  /** ask before pasting text with line breaks into a shell that would run each line at once */
+  confirmMultilinePaste: boolean;
   cursorBlink: boolean;
   sidebarCollapsed: boolean;
   sidebarWidth: number;
@@ -29,6 +31,7 @@ export const DEFAULT_SETTINGS: Settings = {
   rightClick: "menu",
   prefixKey: "Ctrl+B",
   confirmOnClose: true,
+  confirmMultilinePaste: true,
   cursorBlink: true,
   sidebarCollapsed: false,
   sidebarWidth: 250,
@@ -101,6 +104,9 @@ export function matchCombo(e: KeyboardEvent, c: KeyCombo): boolean {
   if (!c.key) return false;
   if (e.ctrlKey !== c.ctrl || e.altKey !== c.alt || e.metaKey !== c.meta) return false;
   if (c.shift && !e.shiftKey) return false;
+  // for letters / digits an extra Shift makes it a different shortcut (e.g. Ctrl+Shift+B ≠ Ctrl+B);
+  // symbol keys often need Shift to be typed at all, so stay lenient there
+  if (!c.shift && e.shiftKey && /^[a-z0-9]$/.test(c.key)) return false;
   const k = eventKeyName(e);
   if (k === c.key) return true;
   // layout-independent fallback (e.g. non-latin keyboards)

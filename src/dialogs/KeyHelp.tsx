@@ -28,6 +28,14 @@ const DIRECT_KEYS: [string, string][] = [
   ["Ctrl+Shift+F", "Search in terminal"],
   ["Ctrl+Shift+C / V", "Copy / paste"],
   ["Ctrl+Shift+Z", "Zoom pane"],
+  ["Ctrl+Shift+S", "Snippets: paste a saved snippet into the focused terminal"],
+  ["Ctrl+O", "SFTP bookmarks (when an SFTP pane is focused)"],
+  ["Ctrl+[ / Ctrl+]", "SFTP: copy the local / remote folder path"],
+  ["F5 / F6", "SFTP: copy / move the selection to the other side"],
+  ["Ctrl+Shift+B", "SFTP: synchronized browsing on / off"],
+  ["Enter / double-click", "SFTP: open the file in Notepad (remote: saves upload back)"],
+  ["F5 (nothing selected) / Ctrl+R", "SFTP: refresh the folder"],
+  ["Ctrl+Wheel", "Bigger / smaller font in the pane under the mouse"],
   ["Alt+Arrows", "Move focus between panes"],
 ];
 

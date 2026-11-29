@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
 import { type AuthMethod, type ForwardSpec, type KeyInfo, type SessionProfile, keyDefaultDir, keyInspect } from "../api";
+import { forwardExposure } from "../lib/forwards";
 import { cls, errMsg, uuid } from "../lib/util";
 import { getApp } from "../state/app";
 import { connectAndOpen } from "../state/connect";
@@ -198,6 +199,9 @@ function SessionEditorBody({ initial, isNew, close }: { initial: SessionProfile;
       const saved = await saveSession(profile, pw, pp);
       close();
       toast.success(isNew ? "Session created" : "Session saved");
+      // The backend drops a saved password when the session now points elsewhere (host/port/user).
+      if (initial.hasPassword && pw === undefined && !saved.hasPassword)
+        toast.warn("Saved password removed", "The host, port or user changed — you'll be asked for the password on the next connect.");
       if (andConnect) void connectAndOpen({ sessionId: saved.id });
     } catch (e) {
       toast.error("Could not save session", e);
@@ -482,6 +486,14 @@ function SessionEditorBody({ initial, isNew, close }: { initial: SessionProfile;
             <div className="hint">
               Local: bind on this PC → destination as seen from the server. Remote: bind on the server → destination as seen from this PC. Dynamic: local SOCKS5 proxy.
             </div>
+            {s.forwards.map((f, i) => {
+              const w = forwardExposure(f);
+              return w ? (
+                <div key={f.id} className="form-error">
+                  ⚠ Forward {i + 1}: {w}
+                </div>
+              ) : null;
+            })}
           </div>
         )}
 
