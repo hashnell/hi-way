@@ -2,6 +2,7 @@ import { useState } from "react";
 import { cls } from "../lib/util";
 import { DEFAULT_FONT, comboFromEvent, useSettings } from "../state/settings";
 import { useVault } from "../state/vault";
+import { ZOOM_LEVELS, setZoom } from "../state/zoom";
 import { openMasterPasswordDialog } from "./VaultDialogs";
 import { openModal } from "../state/ui";
 import { THEMES, getTheme } from "../terminal/themes";
@@ -58,6 +59,16 @@ function SettingsBody({ close }: { close: () => void }) {
             ))}
           </div>
         </div>
+        <label className="field">
+          <span className="field__label">Zoom (Ctrl+= / Ctrl+- / Ctrl+0)</span>
+          <select className="input" value={st.uiZoom} onChange={(e) => setZoom(Number(e.target.value))}>
+            {ZOOM_LEVELS.map((z) => (
+              <option key={z} value={z}>
+                {Math.round(z * 100)}%{z === 1 ? " (default)" : ""}
+              </option>
+            ))}
+          </select>
+        </label>
         <label className="field">
           <span className="field__label">Default terminal theme</span>
           <select className="input" value={st.theme} onChange={(e) => st.set({ theme: e.target.value })}>

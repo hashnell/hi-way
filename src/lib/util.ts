@@ -116,3 +116,19 @@ export function parseQuickConnect(input: string): { username: string; host: stri
   if (!host || !Number.isFinite(port) || port < 1 || port > 65535) return null;
   return { username, host, port };
 }
+
+/**
+ * Turns a stream of wheel events into whole zoom steps: +1 per wheel notch up, -1 down.
+ * Accumulates so touchpads and high-resolution wheels don't jump several steps per gesture.
+ */
+export function wheelStepper(stepPx = 100): (ev: WheelEvent) => number {
+  let acc = 0;
+  return (ev) => {
+    const px = ev.deltaMode === WheelEvent.DOM_DELTA_LINE ? ev.deltaY * 33 : ev.deltaMode === WheelEvent.DOM_DELTA_PAGE ? ev.deltaY * stepPx : ev.deltaY;
+    if (Math.sign(px) !== Math.sign(acc)) acc = 0;
+    acc += px;
+    const steps = Math.trunc(acc / stepPx) || (Math.abs(px) >= stepPx / 2 ? Math.sign(px) : 0);
+    if (steps) acc = 0;
+    return -steps; // wheel up (negative deltaY) → positive
+  };
+}

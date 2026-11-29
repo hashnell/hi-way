@@ -1406,6 +1406,14 @@ textarea.input {
   background: var(--accent);
   font-weight: 700;
 }
+.sb-zoom {
+  font-family: var(--font-mono);
+  color: var(--muted);
+  cursor: pointer;
+}
+.sb-zoom:hover {
+  color: inherit;
+}
 
 /* ───── overlays ───── */
 

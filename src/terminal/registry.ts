@@ -9,7 +9,7 @@ import { type ITerminalOptions, Terminal } from "@xterm/xterm";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { localTermOpen, onTermExit, termClose, termOpen, termResize, termWrite } from "../api";
 import { confirmMultilinePaste } from "../dialogs/PasteConfirm";
-import { copyText, errMsg, readClipboard } from "../lib/util";
+import { copyText, errMsg, readClipboard, wheelStepper } from "../lib/util";
 import { getApp, sessionForConn, tabOfPane, useApp } from "../state/app";
 import { listPanes } from "../state/layout";
 import { getSettings, useSettings } from "../state/settings";
@@ -31,13 +31,11 @@ interface Inst {
   resizeTimer: number | null;
   /** Per-pane font zoom (Ctrl+wheel), in px on top of the configured size. Not persisted. */
   fontDelta: number;
-  wheelAcc: number;
+  wheel: (ev: WheelEvent) => number;
 }
 
 const MIN_FONT = 6;
 const MAX_FONT = 48;
-/** Wheel distance (px) per one font-size step: one notch of a typical mouse wheel. */
-const WHEEL_STEP = 100;
 
 const insts = new Map<string, Inst>();
 const byTermId = new Map<string, string>();
@@ -146,7 +144,7 @@ function create(paneId: string): Inst {
     lastSent: null,
     resizeTimer: null,
     fontDelta: 0,
-    wheelAcc: 0,
+    wheel: wheelStepper(),
   };
 
   term.onData((d) => sendInput(paneId, d));
@@ -188,21 +186,16 @@ function create(paneId: string): Inst {
     },
     { capture: true },
   );
-  // Ctrl+wheel over the pane zooms its font. Capture phase so xterm never sees it as a scroll.
+  // Ctrl+wheel over the pane zooms its font. Capture phase so xterm never sees it as a scroll;
+  // stopPropagation also keeps it from the app-wide Ctrl+wheel zoom (state/zoom.ts).
   host.addEventListener(
     "wheel",
     (ev) => {
       if (!ev.ctrlKey) return;
       ev.preventDefault();
       ev.stopPropagation();
-      const px = ev.deltaMode === WheelEvent.DOM_DELTA_LINE ? ev.deltaY * 33 : ev.deltaMode === WheelEvent.DOM_DELTA_PAGE ? ev.deltaY * WHEEL_STEP : ev.deltaY;
-      // accumulate so high-resolution wheels / touchpads don't jump many sizes per gesture
-      if (Math.sign(px) !== Math.sign(inst.wheelAcc)) inst.wheelAcc = 0;
-      inst.wheelAcc += px;
-      const steps = Math.trunc(inst.wheelAcc / WHEEL_STEP) || (Math.abs(px) >= WHEEL_STEP / 2 ? Math.sign(px) : 0);
-      if (!steps) return;
-      inst.wheelAcc = 0;
-      zoomFont(paneId, -steps); // wheel up (negative deltaY) → bigger
+      const steps = inst.wheel(ev);
+      if (steps) zoomFont(paneId, steps);
     },
     { capture: true, passive: false },
   );

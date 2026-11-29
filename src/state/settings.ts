@@ -16,6 +16,8 @@ export interface Settings {
   cursorBlink: boolean;
   sidebarCollapsed: boolean;
   sidebarWidth: number;
+  /** whole-app zoom factor (1 = 100%), one of ZOOM_LEVELS in state/zoom.ts */
+  uiZoom: number;
 }
 
 export const DEFAULT_FONT =
@@ -35,6 +37,7 @@ export const DEFAULT_SETTINGS: Settings = {
   cursorBlink: true,
   sidebarCollapsed: false,
   sidebarWidth: 250,
+  uiZoom: 1,
 };
 
 const KEY = "hiway.settings.v1";

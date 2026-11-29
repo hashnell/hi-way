@@ -3,6 +3,7 @@ import { useApp } from "../state/app";
 import { listPanes } from "../state/layout";
 import { useSettings } from "../state/settings";
 import { showKeyHelp } from "../dialogs/KeyHelp";
+import { resetZoom } from "../state/zoom";
 
 export function StatusBar() {
   const tab = useApp((s) => s.tabs.find((t) => t.id === s.activeTabId));
@@ -12,6 +13,7 @@ export function StatusBar() {
   const prefix = useApp((s) => s.prefixActive);
   const nConns = useApp((s) => Object.values(s.connections).filter((c) => c.status === "connected" && !c.local).length);
   const prefixKey = useSettings((s) => s.prefixKey);
+  const zoom = useSettings((s) => s.uiZoom);
   const paneCount = tab ? listPanes(tab.layout).length : 0;
 
   return (
@@ -30,6 +32,11 @@ export function StatusBar() {
       {paneCount > 1 && <span className="sb-item">{paneCount} panes{tab?.zoomedPaneId ? " · zoomed" : ""}</span>}
       {tab?.broadcast && <span className="sb-item sb-broadcast">BROADCAST</span>}
       <span className="sb-spacer" />
+      {zoom !== 1 && (
+        <span className="sb-item sb-zoom" title="App zoom (Ctrl+= / Ctrl+-) · click or Ctrl+0 to reset" onClick={resetZoom}>
+          {Math.round(zoom * 100)}%
+        </span>
+      )}
       <span className={cls("sb-item", "sb-prefix", prefix && "sb-prefix--on")} title="tmux-style prefix key" onClick={showKeyHelp}>
         {prefix ? `${prefixKey} …` : prefixKey}
       </span>

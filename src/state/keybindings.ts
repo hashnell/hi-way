@@ -9,6 +9,7 @@ import { duplicateTab, openSftp } from "./connect";
 import { comboLiteral, getSettings, matchCombo, parseCombo } from "./settings";
 import { anyModalOpen, useUi } from "./ui";
 import { vaultOpen } from "./vault";
+import { handleZoomKey } from "./zoom";
 
 const MODIFIERS = new Set(["Control", "Shift", "Alt", "Meta", "AltGraph", "CapsLock", "OS"]);
 
@@ -168,6 +169,11 @@ function handleDirect(e: KeyboardEvent): boolean {
 
 function onKeyDown(e: KeyboardEvent) {
   if (e.isComposing) return;
+  // app zoom works everywhere, like in a browser: unlock screen, dialogs, text fields
+  if (!getApp().prefixActive && !matchCombo(e, parseCombo(getSettings().prefixKey)) && handleZoomKey(e)) {
+    consume(e);
+    return;
+  }
   if (!vaultOpen() && !anyModalOpen()) return; // the unlock screen: no app shortcuts
   if (anyModalOpen()) {
     if (e.key === "Escape") {
