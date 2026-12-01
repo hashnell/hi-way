@@ -17,6 +17,7 @@ import { installKeybindings } from "./state/keybindings";
 import { loadStore } from "./state/sessions";
 import { useSettings } from "./state/settings";
 import { forgetLegacyStorage, hydrateVaultLists, refreshVault, useVault } from "./state/vault";
+import { wireQuitGuards } from "./state/quit";
 import { wireZoom } from "./state/zoom";
 import { wireTerminalRegistry } from "./terminal/registry";
 // vault-backed lists register themselves on import; make sure they exist before the vault opens
@@ -37,6 +38,7 @@ export default function App() {
     wireConnectionEvents();
     installKeybindings();
     wireZoom();
+    wireQuitGuards();
     forgetLegacyStorage();
     void refreshVault();
   }, []);

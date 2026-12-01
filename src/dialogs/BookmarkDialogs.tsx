@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Icon } from "../components/Icon";
 import { type Bookmark, getBookmarks, groupBookmarks, useBookmarks } from "../state/bookmarks";
-import { openModal } from "../state/ui";
+import { type MenuItem, openModal } from "../state/ui";
 import { confirmDialog, Modal } from "./Modal";
 
 /** What the SFTP pane that opened the dialog is currently showing, and how to jump it somewhere. */
@@ -208,4 +208,41 @@ function BookmarkManager({ ctx, close }: { ctx?: BookmarkContext; close: () => v
 
 export function openBookmarkManager(ctx?: BookmarkContext) {
   openModal((close) => <BookmarkManager ctx={ctx} close={close} />);
+}
+
+// ── SFTP panes register here, so the main toolbar can jump the one on screen ──
+
+const targets = new Map<string, () => BookmarkContext>();
+
+/** Called by an SFTP pane while mounted. Returns the unregister function. */
+export function registerBookmarkTarget(paneId: string, get: () => BookmarkContext): () => void {
+  targets.set(paneId, get);
+  return () => {
+    if (targets.get(paneId) === get) targets.delete(paneId);
+  };
+}
+
+export function bookmarkTarget(paneId: string | null | undefined): BookmarkContext | undefined {
+  return paneId ? targets.get(paneId)?.() : undefined;
+}
+
+/** The bookmarks dropdown. Without a pane to jump, the bookmarks are listed but disabled. */
+export function bookmarkMenuItems(ctx?: BookmarkContext): MenuItem[] {
+  const items: MenuItem[] = [];
+  for (const { group, items: bms } of groupBookmarks(getBookmarks().bookmarks)) {
+    if (group) items.push({ header: true, label: group });
+    for (const b of bms) items.push({ label: b.name, disabled: !ctx, onClick: () => ctx?.go(b) });
+  }
+  if (items.length && !ctx) items.unshift({ header: true, label: "Open an SFTP pane to jump" });
+  if (items.length) items.push({ separator: true });
+  items.push(
+    {
+      label: "Bookmark this location…",
+      disabled: !ctx || (!ctx.localPath && !ctx.remotePath),
+      onClick: () => ctx && void editBookmark(bookmarkFromCurrent(ctx), ctx),
+    },
+    // Ctrl+O is an SFTP pane's shortcut: no hint when the menu has no pane to act on
+    { label: "Manage bookmarks…", shortcut: ctx ? "Ctrl+O" : undefined, onClick: () => openBookmarkManager(ctx) },
+  );
+  return items;
 }

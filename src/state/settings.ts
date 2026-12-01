@@ -1,5 +1,6 @@
 import { create } from "zustand";
 import type { KeyboardEvent as ReactKeyboardEvent } from "react";
+import { THEMES } from "../terminal/themes";
 
 export interface Settings {
   uiMode: "dark" | "light";
@@ -63,10 +64,76 @@ export const useSettings = create<SettingsStore>((set) => ({
   reset: () => set({ ...DEFAULT_SETTINGS }),
 }));
 
-useSettings.subscribe((s) => {
+/** The settings values alone (no store methods), as saved and exported. */
+export function settingsData(s: SettingsStore = useSettings.getState()): Settings {
   const { set: _s, reset: _r, ...data } = s;
+  return data;
+}
+
+const LIMITS: Partial<Record<keyof Settings, [number, number]>> = {
+  fontSize: [8, 32],
+  scrollback: [0, 200000],
+  sidebarWidth: [180, 480],
+  uiZoom: [0.5, 2],
+};
+const CHOICES: Partial<Record<keyof Settings, readonly string[]>> = {
+  uiMode: ["dark", "light"],
+  rightClick: ["menu", "paste"],
+};
+
+const MAX_FONT_FAMILY = 300;
+
+/**
+ * A prefix key the keybindings can use: a key with Ctrl, Alt or Meta held (a plain letter
+ * would swallow that letter in every terminal), or a function key on its own.
+ */
+export function usablePrefixKey(s: string): boolean {
+  const c = parseCombo(s);
+  if (!c.key) return false;
+  return c.ctrl || c.alt || c.meta || /^f([1-9]|1[0-9]|2[0-4])$/.test(c.key);
+}
+
+/**
+ * Settings from a backup file, checked: only known keys whose value has the right type (and
+ * range / choice) are taken; anything else is left out (and keeps its current value).
+ */
+export function importableSettings(raw: Record<string, unknown>): Partial<Settings> {
+  const patch: Partial<Settings> = {};
+  for (const key of Object.keys(DEFAULT_SETTINGS) as (keyof Settings)[]) {
+    if (!Object.prototype.hasOwnProperty.call(raw, key)) continue;
+    const v = raw[key];
+    if (typeof v !== typeof DEFAULT_SETTINGS[key]) continue;
+    if (typeof v === "number") {
+      const lim = LIMITS[key];
+      if (!Number.isFinite(v) || (lim && (v < lim[0] || v > lim[1]))) continue;
+    }
+    if (typeof v === "string" && CHOICES[key] && !CHOICES[key]!.includes(v)) continue;
+    if (key === "theme" && !THEMES.some((t) => t.key === v)) continue;
+    if (key === "prefixKey" && !usablePrefixKey(v as string)) continue;
+    if (key === "fontFamily" && (!(v as string).trim() || (v as string).length > MAX_FONT_FAMILY)) continue;
+    (patch as Record<string, unknown>)[key] = v;
+  }
+  return patch;
+}
+
+/** The imported settings that differ from the current ones. */
+export function changedSettings(raw: Record<string, unknown>): Partial<Settings> {
+  const cur = settingsData();
+  const patch = importableSettings(raw);
+  for (const k of Object.keys(patch) as (keyof Settings)[]) if (patch[k] === cur[k]) delete patch[k];
+  return patch;
+}
+
+/** Applies the checked settings from a backup file. Returns how many were taken. */
+export function applyImportedSettings(raw: Record<string, unknown>): number {
+  const patch = importableSettings(raw);
+  useSettings.getState().set(patch);
+  return Object.keys(patch).length;
+}
+
+useSettings.subscribe((s) => {
   try {
-    localStorage.setItem(KEY, JSON.stringify(data));
+    localStorage.setItem(KEY, JSON.stringify(settingsData(s)));
   } catch {
     /* ignore */
   }

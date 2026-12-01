@@ -72,6 +72,25 @@ pub struct StoredSession {
     passphrase: Option<String>,
 }
 
+impl StoredSession {
+    /// Whether a password or key passphrase is saved with it.
+    pub fn has_secret(&self) -> bool {
+        self.password.is_some() || self.passphrase.is_some()
+    }
+
+    pub fn id(&self) -> &str {
+        &self.profile.id
+    }
+
+    pub fn profile(&self) -> &SessionProfile {
+        &self.profile
+    }
+
+    pub fn profile_mut(&mut self) -> &mut SessionProfile {
+        &mut self.profile
+    }
+}
+
 pub fn app_dir() -> Result<PathBuf, String> {
     let dir = dirs::config_dir()
         .ok_or("cannot locate the config directory")?

@@ -1,3 +1,4 @@
+mod export;
 mod forward;
 mod keys;
 mod local;
@@ -7,6 +8,34 @@ mod state;
 mod store;
 mod vault;
 
+/// Hi-Way is an app, not a browser: WebView2's browser shortcuts are switched off — F12 /
+/// Ctrl+Shift+I / J / C (dev tools), Ctrl+J (downloads), Ctrl+P (print), Ctrl+F / F3 (find),
+/// Ctrl+R / F5 (reload), Ctrl+S, Alt+Left / Right (back / forward), Ctrl+Plus / Minus (browser
+/// zoom), and the like. The keys still reach the page, so the app's own shortcuts (zoom
+/// included) and the terminals keep working; editing keys (Ctrl+C / V / X / A / Z) are unaffected.
+fn disable_browser_shortcuts<R: tauri::Runtime>(w: &tauri::WebviewWindow<R>) {
+    #[cfg(windows)]
+    {
+        let r = w.with_webview(|wv| {
+            use webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2Settings3;
+            use windows_core::Interface;
+            let apply = || -> windows_core::Result<()> {
+                let settings = unsafe { wv.controller().CoreWebView2()?.Settings()? };
+                let s3 = settings.cast::<ICoreWebView2Settings3>()?;
+                unsafe { s3.SetAreBrowserAcceleratorKeysEnabled(false) }
+            };
+            if let Err(e) = apply() {
+                eprintln!("could not switch off the browser shortcuts: {e}");
+            }
+        });
+        if let Err(e) = r {
+            eprintln!("could not switch off the browser shortcuts: {e}");
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = w;
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -15,6 +44,13 @@ pub fn run() {
         .manage(state::AppState::default())
         .manage(sftp::SftpState::default())
         .manage(forward::ForwardState::default())
+        .setup(|app| {
+            use tauri::Manager;
+            if let Some(w) = app.get_webview_window("main") {
+                disable_browser_shortcuts(&w);
+            }
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             // vault (encrypted storage for everything below)
             vault::vault_status,
@@ -24,6 +60,13 @@ pub fn run() {
             vault::vault_reset,
             vault::vault_get_items,
             vault::vault_set_items,
+            // backup files
+            export::export_basic,
+            export::export_advanced,
+            export::import_pick,
+            export::import_unlock,
+            export::import_apply,
+            export::import_cancel,
             // store
             store::store_load,
             store::store_upsert_session,

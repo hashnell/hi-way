@@ -1238,6 +1238,16 @@ textarea.input {
   padding: 4px 10px;
   font-size: 11px;
 }
+/* opening a folder: a plain blank list first; "Loading…" only if it takes a while */
+.fl-loading--late {
+  opacity: 0;
+  animation: fl-loading-in 0s linear 0.5s forwards;
+}
+@keyframes fl-loading-in {
+  to {
+    opacity: 1;
+  }
+}
 .fl-error {
   display: flex;
   align-items: center;
@@ -1583,6 +1593,82 @@ textarea.input {
   border-color: var(--accent);
   background: var(--accent-soft);
   color: var(--text);
+}
+/* export dialog: basic / advanced */
+.export-choices {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 12px;
+}
+.export-choice {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  cursor: pointer;
+}
+.export-choice input {
+  accent-color: var(--accent);
+  margin-top: 2px;
+}
+.export-choice--on {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+.export-choice__title {
+  display: block;
+  font-weight: 600;
+  color: var(--text);
+}
+.export-choice__desc {
+  display: block;
+  margin-top: 2px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.45;
+}
+.export-passwords {
+  margin-bottom: 4px;
+}
+.import-info {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 10px 12px;
+  margin-bottom: 12px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  word-break: break-word;
+}
+.import-list {
+  margin: 6px 0 10px;
+  padding-left: 18px;
+  font-size: 12.5px;
+  line-height: 1.5;
+  word-break: break-word;
+}
+.import-list li + li {
+  margin-top: 4px;
+}
+.import-risk {
+  font-size: 12px;
+}
+.import-acting {
+  max-height: 220px;
+  overflow: auto;
+  font-size: 12.5px;
+}
+.import-cmd {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  white-space: pre-wrap;
+  word-break: break-all;
+  unicode-bidi: plaintext;
 }
 .seg-tabs {
   display: flex;

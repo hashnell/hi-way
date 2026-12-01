@@ -138,6 +138,83 @@ export const vaultReset = () => invoke<VaultStatus>("vault_reset");
 export const vaultGetItems = (kind: VaultItemKind) => invoke<unknown[]>("vault_get_items", { kind });
 export const vaultSetItems = (kind: VaultItemKind, items: unknown[]) => invoke<void>("vault_set_items", { kind, items });
 
+// ───────────────────────── Backup files (JSON) ─────────────────────────
+
+// The backend shows the save / open dialogs itself: the page never names the file.
+
+/** Basic export: app settings only, plain JSON. Resolves to the file written, null = cancelled. */
+export const exportBasic = (settings: object, exportedAt: string) =>
+  invoke<string | null>("export_basic", { settings, exportedAt });
+/**
+ * Advanced export: settings + the whole vault, the vault part encrypted under `password`.
+ * `current` = the master password (checked before the save dialog). Resolves to the file
+ * written, null = cancelled.
+ */
+export const exportAdvanced = (settings: object, exportedAt: string, password: string, current: string | null) =>
+  invoke<string | null>("export_advanced", { settings, exportedAt, password, current });
+
+/** How many of each thing a vault (or part of one) holds. */
+export interface VaultCounts {
+  sessions: number;
+  folders: number;
+  bookmarks: number;
+  snippets: number;
+  quickHistory: number;
+}
+
+/** The readable summary in an advanced backup's header (the file may come from anywhere). */
+export type ExportContents = Partial<VaultCounts> & { savedPasswords?: number };
+
+/** What a backup file holds, read before anything is imported. */
+export interface ImportInfo {
+  /** for importUnlock / importApply / importCancel; null for a file without vault data */
+  token: string | null;
+  fileName: string;
+  kind: "basic" | "advanced" | string;
+  exportedAt: string | null;
+  appVersion: string | null;
+  settings: Record<string, unknown> | null;
+  contains: ExportContents | null;
+  hasVault: boolean;
+}
+
+/** A session in a backup that acts on its own once connected. */
+export interface ActingSession {
+  name: string;
+  /** user@host:port */
+  target: string;
+  /** a merge adds it (false: a session with its id is here already and is kept) */
+  new: boolean;
+  startupCommand: string | null;
+  autoForwards: ForwardSpec[];
+}
+
+/** What importing an unlocked backup would do. */
+export interface ImportPreview {
+  mergeAdds: VaultCounts;
+  /** sessions in the file that are here already (a merge keeps the ones here) */
+  mergeKeeps: number;
+  replaceHolds: VaultCounts;
+  replaceRemoves: VaultCounts;
+  acting: ActingSession[];
+}
+
+/** What a vault import added (merge) or now holds (replace). */
+export interface ImportResult extends VaultCounts {
+  replaced: boolean;
+  /** replace only: copy of the vault as it was before */
+  backup: string | null;
+}
+
+/** Asks for a backup file and reads its header. null = cancelled. */
+export const importPick = () => invoke<ImportInfo | null>("import_pick");
+/** Opens the vault part with the file's export password; tells what merge / replace would do. */
+export const importUnlock = (token: string, password: string) => invoke<ImportPreview>("import_unlock", { token, password });
+/** Merges the unlocked contents in (or replaces the vault with them). */
+export const importApply = (token: string, replace: boolean) => invoke<ImportResult>("import_apply", { token, replace });
+/** Forgets an import in progress. */
+export const importCancel = (token: string) => invoke<void>("import_cancel", { token });
+
 // ───────────────────────── Session store ─────────────────────────
 
 export const storeLoad = () => invoke<Store>("store_load");

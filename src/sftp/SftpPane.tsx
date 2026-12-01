@@ -22,12 +22,12 @@ import {
   sftpRemove,
   sftpRename,
 } from "../api";
-import { type BookmarkContext, bookmarkFromCurrent, editBookmark, openBookmarkManager } from "../dialogs/BookmarkDialogs";
+import { type BookmarkContext, bookmarkMenuItems, openBookmarkManager, registerBookmarkTarget } from "../dialogs/BookmarkDialogs";
 import { confirmDialog, promptDialog } from "../dialogs/Modal";
 import { Icon } from "../components/Icon";
 import { cls, copyText, errMsg, formatBytes, isTauri } from "../lib/util";
 import { useApp } from "../state/app";
-import { type Bookmark, getBookmarks, groupBookmarks } from "../state/bookmarks";
+import type { Bookmark } from "../state/bookmarks";
 import { type MenuItem, showMenu, toast } from "../state/ui";
 import { FileList, type FilesDragData } from "./FileList";
 import { applySteps, baseName, crumbs, localJoin, localParent, pathSteps, permsToOctal, posixJoin, posixParent, safeLocalName } from "./paths";
@@ -703,26 +703,14 @@ export function SftpPane({ paneId, connId, gen }: { paneId: string; connId: stri
     go: (b) => void goBookmark(b),
   });
 
+  // the main toolbar's bookmark button reaches this pane through the registry
+  const bookmarkCtxRef = useRef(bookmarkCtx);
+  bookmarkCtxRef.current = bookmarkCtx;
+  useEffect(() => registerBookmarkTarget(paneId, () => bookmarkCtxRef.current()), [paneId]);
+
   const bookmarksMenu = (el: HTMLElement) => {
     const r = el.getBoundingClientRect();
-    const items: MenuItem[] = [];
-    for (const { group, items: bms } of groupBookmarks(getBookmarks().bookmarks)) {
-      if (group) items.push({ header: true, label: group });
-      for (const b of bms) items.push({ label: b.name, onClick: () => void goBookmark(b) });
-    }
-    if (items.length) items.push({ separator: true });
-    items.push(
-      {
-        label: "Bookmark this location…",
-        disabled: !local.path && !remote.path,
-        onClick: () => {
-          const ctx = bookmarkCtx();
-          void editBookmark(bookmarkFromCurrent(ctx), ctx);
-        },
-      },
-      { label: "Manage bookmarks…", shortcut: "Ctrl+O", onClick: () => openBookmarkManager(bookmarkCtx()) },
-    );
-    showMenu({ clientX: r.left, clientY: r.bottom + 2 }, items);
+    showMenu({ clientX: r.left, clientY: r.bottom + 2 }, bookmarkMenuItems(bookmarkCtx()));
   };
 
   return (

@@ -3,6 +3,8 @@ import { cls } from "../lib/util";
 import { DEFAULT_FONT, comboFromEvent, useSettings } from "../state/settings";
 import { useVault } from "../state/vault";
 import { ZOOM_LEVELS, setZoom } from "../state/zoom";
+import { openExportDialog } from "./ExportDialog";
+import { openImportDialog } from "./ImportDialog";
 import { openMasterPasswordDialog } from "./VaultDialogs";
 import { openModal } from "../state/ui";
 import { THEMES, getTheme } from "../terminal/themes";
@@ -114,7 +116,7 @@ function SettingsBody({ close }: { close: () => void }) {
         </label>
         <label className="check field--wide">
           <input type="checkbox" checked={st.confirmOnClose} onChange={(e) => st.set({ confirmOnClose: e.target.checked })} />
-          Confirm before closing panes / tabs with running shells
+          Confirm before closing panes / tabs with running shells, or quitting with connections or shells open
         </label>
         <label className="check field--wide">
           <input type="checkbox" checked={st.confirmMultilinePaste} onChange={(e) => st.set({ confirmMultilinePaste: e.target.checked })} />
@@ -160,6 +162,21 @@ function SettingsBody({ close }: { close: () => void }) {
                   Set master password…
                 </button>
               )}
+            </span>
+          </div>
+        </div>
+
+        <h4 className="field--wide">Backup</h4>
+        <div className="field field--wide">
+          <div className="vault-setting">
+            <span>Export the settings alone, or everything including the vault, to a JSON file — or import one.</span>
+            <span className="vault-setting__actions">
+              <button type="button" className="btn btn--sm" onClick={() => openExportDialog()}>
+                Export…
+              </button>
+              <button type="button" className="btn btn--sm" onClick={() => void openImportDialog()}>
+                Import…
+              </button>
             </span>
           </div>
         </div>

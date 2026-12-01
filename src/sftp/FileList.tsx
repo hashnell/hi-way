@@ -80,7 +80,9 @@ export function FileList(p: FileListProps) {
   }, [browser.path]);
 
   const parent = browser.path ? p.parentOf(browser.path) : null;
-  const selEntries = () => rows.filter((r) => selected.has(r.path));
+  // only rows on screen count: while another folder loads (list blanked) a selection from the
+  // folder before must not reach Delete / F5 / F6 or the status line
+  const selRows = useMemo(() => rows.filter((r) => selected.has(r.path)), [rows, selected]);
 
   const open = (e: FileEntry) => {
     if (e.isDir) void browser.navigate(e.path);
@@ -119,11 +121,46 @@ export function FileList(p: FileListProps) {
         setAnchor(e.path);
         setCursor(e.path);
         sel = [e];
-      } else sel = selEntries();
+      } else sel = selRows;
     } else {
       setSelected(new Set());
     }
     showMenu(ev, p.menuFor(sel));
+  };
+
+  const scrollToRow = (r: FileEntry) =>
+    listRef.current?.querySelector(`[data-path="${CSS.escape(r.path)}"]`)?.scrollIntoView({ block: "nearest" });
+
+  // ── type to select, like Windows Explorer: "c" → first item starting with c ("config"),
+  // "st" typed quickly → "storage"; the same letter again → the next item starting with it ──
+  const typed = useRef({ text: "", at: 0 });
+  const typeSelect = (ch: string) => {
+    const now = Date.now();
+    const t = typed.current;
+    t.text = now - t.at < 1000 ? t.text + ch : ch;
+    t.at = now;
+    const n = rows.length;
+    if (!n) return;
+    const q = t.text.toLocaleLowerCase();
+    const cur = cursor ? rows.findIndex((r) => r.path === cursor) : -1;
+    const find = (needle: string, from: number) => {
+      for (let k = 0; k < n; k++) {
+        const r = rows[(((from + k) % n) + n) % n];
+        if (displayName(r.name).toLocaleLowerCase().startsWith(needle)) return r;
+      }
+      return undefined;
+    };
+    let hit: FileEntry | undefined;
+    if (q.length === 1) hit = find(q, cur + 1); // a new search moves on from the current item
+    else {
+      hit = find(q, Math.max(cur, 0)); // a longer prefix may still be the current item
+      if (!hit && [...q].every((c) => c === q[0])) hit = find(q[0], cur + 1); // "ccc": cycle the c's
+    }
+    if (!hit) return;
+    setCursor(hit.path);
+    setSelected(new Set([hit.path]));
+    setAnchor(hit.path);
+    scrollToRow(hit);
   };
 
   const onKeyDown = (ev: KeyboardEvent) => {
@@ -142,8 +179,16 @@ export function FileList(p: FileListProps) {
         setSelected(new Set([r.path]));
         setAnchor(r.path);
       }
-      listRef.current?.querySelector(`[data-path="${CSS.escape(r.path)}"]`)?.scrollIntoView({ block: "nearest" });
+      scrollToRow(r);
     };
+    // a printable key (no Ctrl / Alt) types into the search; space only once a search is going
+    if (ev.key.length === 1 && !ev.ctrlKey && !ev.altKey && !ev.metaKey) {
+      if (ev.key !== " " || Date.now() - typed.current.at < 1000) {
+        ev.preventDefault();
+        typeSelect(ev.key);
+        return;
+      }
+    }
     switch (ev.key) {
       case "ArrowDown":
         ev.preventDefault();
@@ -172,9 +217,9 @@ export function FileList(p: FileListProps) {
         if (parent) void browser.navigate(parent);
         break;
       case "Delete":
-        if (p.onDelete && selected.size) {
+        if (p.onDelete && selRows.length) {
           ev.preventDefault();
-          p.onDelete(selEntries());
+          p.onDelete(selRows);
         }
         break;
       case "F2":
@@ -187,19 +232,12 @@ export function FileList(p: FileListProps) {
       // nothing is selected), F6 moves it
       case "F5":
         ev.preventDefault();
-        if (selected.size) p.onTransfer(selEntries());
+        if (selRows.length) p.onTransfer(selRows);
         else void browser.refresh();
         break;
       case "F6":
         ev.preventDefault();
-        if (selected.size && p.onMove) p.onMove(selEntries());
-        break;
-      case "r":
-      case "R":
-        if (ev.ctrlKey && !ev.shiftKey && !ev.altKey) {
-          ev.preventDefault();
-          void browser.refresh();
-        }
+        if (selRows.length && p.onMove) p.onMove(selRows);
         break;
       case "a":
         if (ev.ctrlKey || ev.metaKey) {
@@ -237,7 +275,25 @@ export function FileList(p: FileListProps) {
   );
 
   return (
-    <div className={cls("fl", isOver && "fl--drop")} {...dropProps} {...p.dropAttr}>
+    <div
+      className={cls("fl", isOver && "fl--drop")}
+      {...dropProps}
+      {...p.dropAttr}
+      // Ctrl+R refreshes this side wherever the focus is in it (list, toolbar, headers…)
+      onKeyDown={(ev) => {
+        if (ev.ctrlKey && !ev.shiftKey && !ev.altKey && !ev.metaKey && ev.code === "KeyR") {
+          if ((ev.target as HTMLElement).closest("input, textarea, select")) return;
+          ev.preventDefault();
+          void browser.refresh();
+        }
+      }}
+      // clicking a non-interactive spot (column headers, status line…) makes this the active side
+      onMouseDown={(ev) => {
+        if (!(ev.target as HTMLElement).closest("input, textarea, select, button, [tabindex]")) {
+          requestAnimationFrame(() => listRef.current?.focus({ preventScroll: true }));
+        }
+      }}
+    >
       <div className="fl-toolbar">
         <span className="fl-title">{p.title}</span>
         {p.drives && p.drives.length > 1 && (
@@ -274,8 +330,8 @@ export function FileList(p: FileListProps) {
         {p.tools}
         <button
           className="btn btn--sm fl-transfer"
-          disabled={!selected.size}
-          onClick={() => p.onTransfer(selEntries())}
+          disabled={!selRows.length}
+          onClick={() => p.onTransfer(selRows)}
           title={`${p.transferLabel} (F5)`}
         >
           <Icon name={side === "local" ? "upload" : "download"} size={13} /> <span className="fl-transfer__label">{p.transferLabel}</span>
@@ -341,7 +397,7 @@ export function FileList(p: FileListProps) {
             </button>
           </div>
         )}
-        {parent && (
+        {parent && !browser.switching && (
           <div className="fl-row fl-row--parent" onDoubleClick={() => void browser.navigate(parent)}>
             <div className="fl-c-name">
               <Icon name="up" size={14} /> ..
@@ -359,17 +415,17 @@ export function FileList(p: FileListProps) {
             onClick={(ev) => clickRow(ev, e)}
             onDoubleClick={() => open(e)}
             onContextMenu={(ev) => contextRow(ev, e)}
-            dragEntries={() => (selected.has(e.path) ? selEntries() : [e])}
+            dragEntries={() => (selected.has(e.path) ? selRows : [e])}
             onDropFiles={p.onDropFiles}
           />
         ))}
         {!rows.length && !browser.loading && !browser.error && browser.path && <div className="fl-empty">Empty folder</div>}
-        {browser.loading && <div className="fl-loading">Loading…</div>}
+        {browser.loading && <div className={cls("fl-loading", browser.switching && "fl-loading--late")}>Loading…</div>}
       </div>
       <div className="fl-status">
         {rows.length} item{rows.length === 1 ? "" : "s"}
-        {selected.size > 0 &&
-          ` · ${selected.size} selected (${formatBytes(selEntries().reduce((a, b) => a + (b.isDir ? 0 : b.size), 0))})`}
+        {selRows.length > 0 &&
+          ` · ${selRows.length} selected (${formatBytes(selRows.reduce((a, b) => a + (b.isDir ? 0 : b.size), 0))})`}
       </div>
     </div>
   );

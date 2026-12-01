@@ -54,7 +54,11 @@ export async function hydrateVaultLists() {
   await Promise.all(
     [...loaders].map(async ([kind, apply]) => {
       try {
-        apply(await vaultGetItems(kind));
+        const items = await vaultGetItems(kind);
+        // re-loading (after an import): the list's change handler must not write back what was
+        // just read — that would be one needless vault write per list
+        hydrated.delete(kind);
+        apply(items);
         hydrated.add(kind);
       } catch (e) {
         toast.error(`Could not load ${kind} from the vault`, e);
