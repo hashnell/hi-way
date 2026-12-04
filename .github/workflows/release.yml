@@ -18,7 +18,7 @@ jobs:
     # Caches are shared with the CI workflow, so a poisoned cache entry would otherwise end up
     # inside the shipped binary.
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       # The tag name goes through an env var, never ${{ }} inside the script: git allows
       # "$(...)" in ref names, which pwsh would execute inside a double-quoted string.
