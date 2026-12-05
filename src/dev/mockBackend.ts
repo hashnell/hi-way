@@ -152,7 +152,54 @@ const fe = (dir: string, name: string, isDir: boolean, size = 0, sep = "/", perm
   permissions: perms ?? (isDir ? "drwxr-xr-x" : "-rw-r--r--"),
 });
 const remoteFs: FsTree = new Map();
-const R = (dir: string, items: [string, boolean, number?, string?][]) => remoteFs.set(dir, items.map(([n, d, s, p]) => fe(dir, n, d, s ?? 0, "/", p)));
+// server accounts: everything under /home/demo is demo's, the rest root's (auth.log: group adm)
+const mockUsers = [{ id: 0, name: "root" }, { id: 33, name: "www-data" }, { id: 1000, name: "demo" }];
+const mockGroups = [{ id: 0, name: "root" }, { id: 4, name: "adm" }, { id: 33, name: "www-data" }, { id: 1000, name: "demo" }];
+const nameOf = (list: { id: number; name: string }[], id: number) => list.find((x) => x.id === id)?.name ?? String(id);
+function setOwner(e: FileEntry, uid: number, gid: number) {
+  Object.assign(e, { uid, gid, owner: nameOf(mockUsers, uid), group: nameOf(mockGroups, gid) });
+  return e;
+}
+const R = (dir: string, items: [string, boolean, number?, string?][]) =>
+  remoteFs.set(
+    dir,
+    items.map(([n, d, s, p]) => {
+      const e = fe(dir, n, d, s ?? 0, "/", p);
+      const mine = e.path.startsWith("/home/demo");
+      return setOwner(e, mine ? 1000 : 0, mine ? 1000 : n === "auth.log" ? 4 : 0);
+    }),
+  );
+/** "-rwsr-x---" style string for a mode */
+function permStr(isDir: boolean, m: number) {
+  const tri = (v: number, special: boolean, on: string, off: string) =>
+    (v & 4 ? "r" : "-") + (v & 2 ? "w" : "-") + (special ? (v & 1 ? on : off) : v & 1 ? "x" : "-");
+  return (isDir ? "d" : "-") + tri((m >> 6) & 7, !!(m & 0o4000), "s", "S") + tri((m >> 3) & 7, !!(m & 0o2000), "s", "S") + tri(m & 7, !!(m & 0o1000), "t", "T");
+}
+function modeOf(perms: string) {
+  let m = 0;
+  const p = perms.slice(1);
+  [0, 1, 2].forEach((g) => {
+    const sh = (2 - g) * 3;
+    if (p[g * 3] === "r") m |= 4 << sh;
+    if (p[g * 3 + 1] === "w") m |= 2 << sh;
+    if ("xst".includes(p[g * 3 + 2])) m |= 1 << sh;
+    if ("sS".includes(p[g * 3 + 2])) m |= g === 0 ? 0o4000 : 0o2000;
+    if ("tT".includes(p[g * 3 + 2])) m |= 0o1000;
+  });
+  return m;
+}
+/** the entry for a remote path (the root and listed folders included) */
+function remoteEntry(path: string): FileEntry | undefined {
+  if (path === "/") return setOwner({ ...fe("/", "", true, 0, "/"), name: "/", path: "/" }, 0, 0);
+  return findEntry(remoteFs, path, "/");
+}
+/** every entry at and below `path` */
+function remoteTree(path: string): FileEntry[] {
+  const self = remoteEntry(path);
+  const out: FileEntry[] = self ? [self] : [];
+  if (self?.isDir) for (const c of remoteFs.get(path === "/" ? "/" : path.replace(/\/+$/, "")) ?? []) out.push(...remoteTree(c.path));
+  return out;
+}
 R("/", [["home", true], ["etc", true], ["var", true], ["tmp", true, 0, "drwxrwxrwt"]]);
 R("/home", [["demo", true]]);
 R("/home/demo", [["projects", true], ["logs", true], [".ssh", true, 0, "drwx------"], ["deploy.sh", false, 2048, "-rwxr-xr-x"], ["notes.md", false, 5120], ["backup.tar.gz", false, 73400320]]);
@@ -202,6 +249,7 @@ function addEntry(fs: FsTree, path: string, sep: string, isDir: boolean, size: n
   if (!items) throw `No such directory: ${dir}`;
   const idx = items.findIndex((x) => x.name === name);
   const e = fe(dir, name, isDir, size, sep, sep === "/" ? undefined : "");
+  if (sep === "/") setOwner(e, 1000, 1000);
   if (idx >= 0) items[idx] = e;
   else items.push(e);
   if (isDir && !fs.has(path)) fs.set(path, []);
@@ -569,10 +617,73 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
     case "sftp_chmod": {
       const e = findEntry(remoteFs, a.path as string, "/");
       if (!e) throw "No such file";
-      const m = a.mode as number;
-      const bits = (n: number) => (n & 4 ? "r" : "-") + (n & 2 ? "w" : "-") + (n & 1 ? "x" : "-");
-      e.permissions = (e.isDir ? "d" : "-") + bits((m >> 6) & 7) + bits((m >> 3) & 7) + bits(m & 7);
+      e.permissions = permStr(e.isDir, a.mode as number);
       return null;
+    }
+    case "sftp_stat":
+      await sleep(120);
+      return (a.paths as string[]).map((p) => {
+        const e = remoteEntry(p);
+        if (!e) throw `${p}: No such file`;
+        return { ...e };
+      });
+    case "sftp_readlink":
+      return "/srv/shared/" + (a.path as string).split("/").pop();
+    case "sftp_users_groups":
+      await sleep(150);
+      return { users: mockUsers, groups: mockGroups };
+    case "sftp_set_props": {
+      const c = a.change as { setMode: number; clearMode: number; uid: number | null; gid: number | null; recursive: boolean; addXToDirs: boolean };
+      const ch = a.onProgress as Chan<number>;
+      const res = { changed: 0, failed: 0, errors: [] as string[] };
+      let done = 0;
+      for (const p of a.paths as string[]) {
+        const items = c.recursive ? remoteTree(p) : [remoteEntry(p)].filter((x): x is FileEntry => !!x);
+        for (const e of items) {
+          await sleep(15);
+          done++;
+          if (done % 5 === 0) ch.onmessage(done);
+          if (e.path.startsWith("/etc") && (c.uid !== null || c.gid !== null)) {
+            res.failed++;
+            if (res.errors.length < 20) res.errors.push(`${e.path}: Permission denied`);
+            continue;
+          }
+          const before = `${e.permissions}|${e.uid}|${e.gid}`;
+          if (c.uid !== null || c.gid !== null) setOwner(e, c.uid ?? e.uid ?? 0, c.gid ?? e.gid ?? 0);
+          if (c.setMode | c.clearMode || (e.isDir && c.addXToDirs)) {
+            let m = (modeOf(e.permissions) & ~c.clearMode) | c.setMode;
+            if (e.isDir && c.addXToDirs) for (const [r, x] of [[0o400, 0o100], [0o40, 0o10], [0o4, 0o1]]) if (m & r) m |= x;
+            e.permissions = permStr(e.isDir, m);
+          }
+          if (before !== `${e.permissions}|${e.uid}|${e.gid}`) res.changed++;
+        }
+      }
+      ch.onmessage(done);
+      return res;
+    }
+    case "sftp_dir_size": {
+      const ch = a.onProgress as { onmessage: (s: unknown) => void };
+      const t = { bytes: 0, files: 0, dirs: 0, unreadable: 0 };
+      for (const p of a.paths as string[]) {
+        for (const e of remoteTree(p)) {
+          if (e.path === p) {
+            if (!e.isDir) (t.files++, (t.bytes += e.size));
+            continue;
+          }
+          if (e.isDir) t.dirs++;
+          else (t.files++, (t.bytes += e.size));
+          await sleep(20);
+          ch.onmessage({ ...t });
+        }
+      }
+      return t;
+    }
+    case "sftp_checksum": {
+      await sleep(250 + Math.random() * 400);
+      const len = { md5: 32, sha1: 40, sha224: 56, sha256: 64, sha384: 96, sha512: 128 }[a.algorithm as string] ?? 64;
+      const d = new Uint8Array(await crypto.subtle.digest("SHA-512", enc.encode(`${a.algorithm}:${a.path}`)));
+      const hex = [...d, ...d].map((b) => b.toString(16).padStart(2, "0")).join("").slice(0, len);
+      return { hash: hex, method: (a.path as string).startsWith("/var") ? "sftp" : "server" };
     }
     case "sftp_download": {
       const src = findEntry(remoteFs, a.remotePath as string, "/");

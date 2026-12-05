@@ -175,6 +175,12 @@ function onKeyDown(e: KeyboardEvent) {
     return;
   }
   if (!vaultOpen() && !anyModalOpen()) return; // the unlock screen: no app shortcuts
+  // a menu (also one opened from a dialog, e.g. a picker) closes before the dialog under it
+  if (useUi.getState().menu && e.key === "Escape") {
+    consume(e);
+    useUi.getState().hideMenu();
+    return;
+  }
   if (anyModalOpen()) {
     if (e.key === "Escape") {
       const ui = useUi.getState();
@@ -185,11 +191,6 @@ function onKeyDown(e: KeyboardEvent) {
         ui.closeModal(top.id);
       }
     }
-    return;
-  }
-  if (useUi.getState().menu && e.key === "Escape") {
-    consume(e);
-    useUi.getState().hideMenu();
     return;
   }
   const app = getApp();

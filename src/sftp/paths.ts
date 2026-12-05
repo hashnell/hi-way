@@ -145,21 +145,19 @@ export function applySteps(base: string, steps: PathSteps, toLocal: boolean): st
   return p;
 }
 
-/** "drwxr-xr-x" → "755" (also handles setuid/sticky letters). */
-export function permsToOctal(perms: string): string {
+/** "drwxr-sr-x" → its 12 permission bits (0o2755); null when it isn't such a string. */
+export function parseMode(perms: string): number | null {
   const p = perms.length === 10 ? perms.slice(1) : perms;
-  if (p.length !== 9) return "644";
-  let special = 0;
-  const digits = [0, 1, 2].map((g) => {
-    const s = p.slice(g * 3, g * 3 + 3);
-    let v = 0;
-    if (s[0] === "r") v += 4;
-    if (s[1] === "w") v += 2;
-    const x = s[2];
-    if (x === "x" || x === "s" || x === "t") v += 1;
-    if (x === "s" || x === "S") special |= g === 0 ? 4 : 2;
-    if (x === "t" || x === "T") special |= 1;
-    return v;
+  if (!/^[r-][w-][xsS-][r-][w-][xsS-][r-][w-][xtT-]$/.test(p)) return null;
+  let m = 0;
+  [0, 1, 2].forEach((g) => {
+    const shift = (2 - g) * 3;
+    if (p[g * 3] === "r") m |= 4 << shift;
+    if (p[g * 3 + 1] === "w") m |= 2 << shift;
+    const x = p[g * 3 + 2];
+    if (x === "x" || x === "s" || x === "t") m |= 1 << shift;
+    if (x === "s" || x === "S") m |= g === 0 ? 0o4000 : 0o2000;
+    if (x === "t" || x === "T") m |= 0o1000;
   });
-  return (special ? String(special) : "") + digits.join("");
+  return m;
 }

@@ -8,7 +8,7 @@ import { crumbs, displayName } from "./paths";
 import type { Browser } from "./useBrowser";
 
 export type Side = "local" | "remote";
-type SortKey = "name" | "size" | "mtime" | "permissions";
+type SortKey = "name" | "size" | "mtime" | "permissions" | "owner" | "group";
 
 export interface FilesDragData {
   paneId: string;
@@ -37,6 +37,10 @@ export interface FileListProps {
   dropAttr?: Record<string, string>;
   /** extra toolbar buttons, shown before the transfer button */
   tools?: ReactNode;
+  /** Properties (Alt+Enter): the selection, or [] for the folder shown */
+  onProperties?: (sel: FileEntry[]) => void;
+  /** show the Owner and Group columns */
+  owners?: boolean;
 }
 
 export function FileList(p: FileListProps) {
@@ -64,6 +68,12 @@ export function FileList(p: FileListProps) {
           break;
         case "permissions":
           r = a.permissions.localeCompare(b.permissions);
+          break;
+        case "owner":
+          r = (a.owner ?? "").localeCompare(b.owner ?? "", undefined, { numeric: true });
+          break;
+        case "group":
+          r = (a.group ?? "").localeCompare(b.group ?? "", undefined, { numeric: true });
           break;
       }
       if (r === 0) r = a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" });
@@ -208,6 +218,11 @@ export function FileList(p: FileListProps) {
         break;
       case "Enter": {
         ev.preventDefault();
+        if (ev.altKey) {
+          // Alt+Enter: Properties of the selection (nothing selected: of this folder)
+          if (!ev.ctrlKey && !ev.shiftKey && !ev.metaKey && browser.path) p.onProperties?.(selRows);
+          break;
+        }
         const r = rows[idx];
         if (r) open(r);
         break;
@@ -276,7 +291,7 @@ export function FileList(p: FileListProps) {
 
   return (
     <div
-      className={cls("fl", isOver && "fl--drop")}
+      className={cls("fl", isOver && "fl--drop", p.owners && "fl--owners")}
       {...dropProps}
       {...p.dropAttr}
       // Ctrl+R refreshes this side wherever the focus is in it (list, toolbar, headers…)
@@ -378,6 +393,8 @@ export function FileList(p: FileListProps) {
         {sortBtn("size", "Size", "fl-c-size")}
         {sortBtn("mtime", "Modified", "fl-c-mtime")}
         {sortBtn("permissions", "Perms", "fl-c-perm")}
+        {p.owners && sortBtn("owner", "Owner", "fl-c-owner")}
+        {p.owners && sortBtn("group", "Group", "fl-c-group")}
       </div>
       <div
         className="fl-body"
@@ -417,6 +434,7 @@ export function FileList(p: FileListProps) {
             onContextMenu={(ev) => contextRow(ev, e)}
             dragEntries={() => (selected.has(e.path) ? selRows : [e])}
             onDropFiles={p.onDropFiles}
+            owners={p.owners}
           />
         ))}
         {!rows.length && !browser.loading && !browser.error && browser.path && <div className="fl-empty">Empty folder</div>}
@@ -442,6 +460,7 @@ function Row(props: {
   onContextMenu: (e: MouseEvent) => void;
   dragEntries: () => FileEntry[];
   onDropFiles: (data: FilesDragData, destDir: string) => void;
+  owners?: boolean;
 }) {
   const e = props.entry;
   const { dropProps, isOver } = useDropTarget({
@@ -475,6 +494,16 @@ function Row(props: {
       <div className="fl-c-size">{e.isDir ? "" : formatBytes(e.size)}</div>
       <div className="fl-c-mtime">{formatMtime(e.mtime)}</div>
       <div className="fl-c-perm mono">{e.permissions}</div>
+      {props.owners && (
+        <div className="fl-c-owner" title={e.uid != null ? `${displayName(e.owner ?? "")} (uid ${e.uid})` : undefined}>
+          {displayName(e.owner ?? "")}
+        </div>
+      )}
+      {props.owners && (
+        <div className="fl-c-group" title={e.gid != null ? `${displayName(e.group ?? "")} (gid ${e.gid})` : undefined}>
+          {displayName(e.group ?? "")}
+        </div>
+      )}
     </div>
   );
 }

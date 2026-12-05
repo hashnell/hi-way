@@ -89,8 +89,11 @@ export interface FileEntry {
   size: number;
   mtime: number | null; // unix seconds
   permissions: string; // "drwxr-xr-x" style, "" when unknown
+  /** owner / group name, or the numeric id when the server's name for it is not known */
   owner?: string | null;
   group?: string | null;
+  uid?: number | null;
+  gid?: number | null;
 }
 
 export interface TransferProgress {
@@ -316,7 +319,77 @@ export const sftpRemove = (sftpId: string, path: string, recursive: boolean) =>
 export const sftpRename = (sftpId: string, from: string, to: string) => invoke<void>("sftp_rename", { sftpId, from, to });
 export const sftpChmod = (sftpId: string, path: string, mode: number) => invoke<void>("sftp_chmod", { sftpId, path, mode });
 
-/** Resolves when the transfer finishes (files or whole directories). Rejects with "CANCELLED" if cancelled. */
+// Properties dialog. Long operations take an `opId`: transferCancel(opId) stops them (they reject with "CANCELLED").
+
+/** Fresh attributes; a symlink reports its target's (what a chmod / chown changes), with isSymlink set. */
+export const sftpStat = (sftpId: string, paths: string[]) => invoke<FileEntry[]>("sftp_stat", { sftpId, paths });
+/** Where a symlink points. */
+export const sftpReadlink = (sftpId: string, path: string) => invoke<string>("sftp_readlink", { sftpId, path });
+
+export interface IdName {
+  id: number;
+  name: string;
+}
+/** The server's users and groups (its /etc/passwd and /etc/group; empty when unreadable). */
+export interface UsersGroups {
+  users: IdName[];
+  groups: IdName[];
+}
+export const sftpUsersGroups = (sftpId: string) => invoke<UsersGroups>("sftp_users_groups", { sftpId });
+
+export interface PropChange {
+  /** permission bits (≤ 0o7777) to switch on / off; bits in neither stay as they are on each item */
+  setMode: number;
+  clearMode: number;
+  /** null = keep */
+  uid: number | null;
+  gid: number | null;
+  /** also everything inside the selected folders (symlinks inside are never followed) */
+  recursive: boolean;
+  /** folders also get x where they are readable (owner / group / others) */
+  addXToDirs: boolean;
+}
+export interface PropResult {
+  changed: number;
+  failed: number;
+  /** the first few failures */
+  errors: string[];
+}
+/** onProgress: items handled so far. */
+export const sftpSetProps = (sftpId: string, paths: string[], change: PropChange, opId: string, onProgress: (done: number) => void) => {
+  const ch = new Channel<number>();
+  ch.onmessage = onProgress;
+  return invoke<PropResult>("sftp_set_props", { sftpId, paths, change, opId, onProgress: ch });
+};
+
+export interface DirSize {
+  bytes: number;
+  files: number;
+  /** folders inside the selection */
+  dirs: number;
+  /** folders that could not be listed */
+  unreadable: number;
+}
+export const sftpDirSize = (sftpId: string, paths: string[], opId: string, onProgress: (s: DirSize) => void) => {
+  const ch = new Channel<DirSize>();
+  ch.onmessage = onProgress;
+  return invoke<DirSize>("sftp_dir_size", { sftpId, paths, opId, onProgress: ch });
+};
+
+export type ChecksumAlgorithm = "md5" | "sha1" | "sha224" | "sha256" | "sha384" | "sha512";
+export interface Checksum {
+  /** lowercase hex */
+  hash: string;
+  /** "server": computed by the server's own tool; "sftp": the file was read over SFTP and hashed here */
+  method: "server" | "sftp";
+}
+export const sftpChecksum = (sftpId: string, path: string, algorithm: ChecksumAlgorithm, opId: string) =>
+  invoke<Checksum>("sftp_checksum", { sftpId, path, algorithm, opId });
+
+/**
+ * Resolves when the transfer finishes (files or whole directories). Rejects with "CANCELLED" if cancelled.
+ * Transfers keep the source's modification and access times (files and folders).
+ */
 export const sftpDownload = (
   sftpId: string,
   remotePath: string,

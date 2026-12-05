@@ -13,7 +13,6 @@ import {
   localMkdir,
   localRemove,
   localRename,
-  sftpChmod,
   sftpClose,
   sftpHome,
   sftpList,
@@ -30,7 +29,8 @@ import { useApp } from "../state/app";
 import type { Bookmark } from "../state/bookmarks";
 import { type MenuItem, showMenu, toast } from "../state/ui";
 import { FileList, type FilesDragData } from "./FileList";
-import { applySteps, baseName, crumbs, localJoin, localParent, pathSteps, permsToOctal, posixJoin, posixParent, safeLocalName } from "./paths";
+import { applySteps, baseName, crumbs, localJoin, localParent, pathSteps, posixJoin, posixParent, safeLocalName } from "./paths";
+import { openRemoteProperties } from "./PropertiesDialog";
 import { TransferPanel } from "./TransferPanel";
 import { cancelAllForPane, enqueueTransfer } from "./transfers";
 import { useBrowser } from "./useBrowser";
@@ -421,25 +421,22 @@ export function SftpPane({ paneId, connId, gen }: { paneId: string; connId: stri
     }
   }
 
-  async function remoteChmod(sel: FileEntry[]) {
-    if (!sftpId || !sel.length) return;
-    const v = await promptDialog({
-      title: sel.length === 1 ? `Permissions of ${sel[0].name}` : `Permissions of ${sel.length} items`,
-      label: "Octal mode",
-      initial: permsToOctal(sel[0].permissions),
-      hint: "e.g. 644 (rw-r--r--), 755 (rwxr-xr-x), 600 (rw-------)",
-      validate: (x) => (/^[0-7]{3,4}$/.test(x.trim()) ? null : "Enter 3 or 4 octal digits"),
+  /** Properties (Alt+Enter): owner, group, permissions, size, checksums. Nothing selected: the folder shown. */
+  function remoteProperties(sel: FileEntry[]) {
+    if (!sftpId) return void toast.warn("SFTP is not connected");
+    const dir = remoteRef.current.path;
+    const entries: FileEntry[] = sel.length
+      ? sel
+      : dir
+        ? [{ name: baseName(dir) || "/", path: dir, isDir: true, isSymlink: false, size: 0, mtime: null, permissions: "" }]
+        : [];
+    if (!entries.length) return;
+    openRemoteProperties({
+      sftpId,
+      entries,
+      listing: remoteRef.current.entries,
+      onChanged: () => void remoteRef.current.refresh(),
     });
-    if (v == null) return;
-    const mode = parseInt(v.trim(), 8);
-    for (const e of sel) {
-      try {
-        await sftpChmod(sftpId, e.path, mode);
-      } catch (err) {
-        toast.error(`chmod failed for ${e.name}`, err);
-      }
-    }
-    void remote.refresh();
   }
 
   const copyPaths = (sel: FileEntry[], dir: string) => {
@@ -453,12 +450,13 @@ export function SftpPane({ paneId, connId, gen }: { paneId: string; connId: stri
     { label: "Move to local folder…", shortcut: "F6", disabled: !sel.length || !local.path, onClick: () => void download(sel, undefined, true) },
     { separator: true },
     { label: "Rename…", shortcut: "F2", disabled: sel.length !== 1, onClick: () => void remoteRename(sel[0]) },
-    { label: "Permissions (chmod)…", disabled: !sel.length, onClick: () => void remoteChmod(sel) },
     { label: "Delete…", shortcut: "Del", danger: true, disabled: !sel.length, onClick: () => void remoteDelete(sel) },
     { separator: true },
     { label: "New folder…", disabled: !remote.path, onClick: () => void remoteMkdir() },
     { label: sel.length ? "Copy path" : "Copy current path", onClick: () => copyPaths(sel, remote.path) },
     { label: "Refresh", shortcut: "Ctrl+R", onClick: () => void remote.refresh() },
+    { separator: true },
+    { label: "Properties…", shortcut: "Alt+Enter", disabled: !sftpId || !remote.path, onClick: () => remoteProperties(sel) },
   ];
 
   // ── local file operations ──
@@ -792,6 +790,8 @@ export function SftpPane({ paneId, connId, gen }: { paneId: string; connId: stri
             onTransfer={(sel) => void download(sel)}
             onMove={(sel) => void download(sel, undefined, true)}
             dropAttr={{ "data-sftp-remote": paneId }}
+            onProperties={remoteProperties}
+            owners
             tools={
               <>
                 {syncButton}
