@@ -58,7 +58,7 @@ strip = true
 [target."cfg(windows)".dependencies]
 # same versions wry uses (see Cargo.lock): to switch off WebView2's browser shortcuts
 webview2-com = "0.39"
-windows-core = "0.62"
+windows-core = "0.101"
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Memory", "Win32_System_Threading"] }
 
 # Keep debug builds small (disk space is tight): line tables for our crate, no debuginfo for deps.
