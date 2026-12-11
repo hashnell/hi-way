@@ -159,6 +159,9 @@ function handleDirect(e: KeyboardEvent): boolean {
       ArrowUp: "up",
       ArrowDown: "down",
     };
+    // in an SFTP file list Alt+Up / Left / Right are its own (parent folder, back, forward),
+    // as in a browser; Alt+Down still moves the focus, and the prefix + arrows always do
+    if (map[k] && k !== "ArrowDown" && e.target instanceof Element && e.target.closest("[data-file-list]")) return false;
     if (map[k]) {
       app.focusDirection(map[k]);
       return true;

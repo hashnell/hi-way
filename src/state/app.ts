@@ -35,6 +35,8 @@ export interface Tab {
   sessionId: string | null;
   layout: LayoutNode;
   focusedPaneId: string;
+  /** panes focused before the focused one, most recent last: closing it goes back to the last */
+  focusHistory: string[];
   zoomedPaneId: string | null;
   broadcast: boolean;
 }
@@ -109,6 +111,16 @@ export const useApp = create<AppState>((set, get) => {
     const s = get();
     return s.tabs.find((t) => t.id === s.activeTabId) ?? null;
   };
+
+  /** `t` with `paneId` focused; the pane focused until now goes on the focus history */
+  const focusIn = (t: Tab, paneId: string): Tab =>
+    t.focusedPaneId === paneId
+      ? t
+      : {
+          ...t,
+          focusedPaneId: paneId,
+          focusHistory: [...t.focusHistory.filter((id) => id !== paneId && id !== t.focusedPaneId), t.focusedPaneId],
+        };
 
   const makePane = (connId: string, kind: PaneKind, runStartup: boolean): PaneState => ({
     id: uuid(),
@@ -190,6 +202,7 @@ export const useApp = create<AppState>((set, get) => {
         sessionId: sessionId ?? conn?.sessionId ?? null,
         layout: leaf(pane.id),
         focusedPaneId: pane.id,
+        focusHistory: [],
         zoomedPaneId: null,
         broadcast: false,
       };
@@ -209,7 +222,7 @@ export const useApp = create<AppState>((set, get) => {
         panes: { ...s.panes, [pane.id]: pane },
         tabs: s.tabs.map((t) =>
           t.id === tab.id
-            ? { ...t, layout: splitPane(t.layout, target, pane.id, dir), focusedPaneId: pane.id, zoomedPaneId: null }
+            ? { ...focusIn(t, pane.id), layout: splitPane(t.layout, target, pane.id, dir), zoomedPaneId: null }
             : t,
         ),
       });
@@ -234,17 +247,19 @@ export const useApp = create<AppState>((set, get) => {
         }
         const order = listPanes(tab.layout);
         const remaining = listPanes(layout);
+        const focusHistory = tab.focusHistory.filter((id) => id !== paneId && remaining.includes(id));
         let focused = tab.focusedPaneId;
         if (focused === paneId) {
+          // back to the pane that was active before this one; none known: the one now in its place
           const i = order.indexOf(paneId);
-          focused = remaining[Math.min(i, remaining.length - 1)] ?? remaining[0];
+          focused = focusHistory.pop() ?? remaining[Math.min(i, remaining.length - 1)] ?? remaining[0];
         }
         return {
           panes,
           termSizes,
           tabs: s.tabs.map((t) =>
             t.id === tab.id
-              ? { ...t, layout, focusedPaneId: focused, zoomedPaneId: t.zoomedPaneId === paneId ? null : t.zoomedPaneId }
+              ? { ...t, layout, focusedPaneId: focused, focusHistory, zoomedPaneId: t.zoomedPaneId === paneId ? null : t.zoomedPaneId }
               : t,
           ),
         };
@@ -269,7 +284,7 @@ export const useApp = create<AppState>((set, get) => {
         if (tab.focusedPaneId === paneId && s.activeTabId === tab.id) return s;
         return {
           activeTabId: tab.id,
-          tabs: s.tabs.map((t) => (t.id === tab.id ? { ...t, focusedPaneId: paneId } : t)),
+          tabs: s.tabs.map((t) => (t.id === tab.id ? focusIn(t, paneId) : t)),
         };
       }),
 
@@ -277,7 +292,7 @@ export const useApp = create<AppState>((set, get) => {
       const tab = activeTab();
       if (!tab) return;
       const n = neighbor(tab.layout, tab.focusedPaneId, dir);
-      if (n) updateTab(tab.id, (t) => ({ ...t, focusedPaneId: n, zoomedPaneId: t.zoomedPaneId ? n : null }));
+      if (n) updateTab(tab.id, (t) => ({ ...focusIn(t, n), zoomedPaneId: t.zoomedPaneId ? n : null }));
     },
 
     focusNextPane: (delta) => {
@@ -286,7 +301,7 @@ export const useApp = create<AppState>((set, get) => {
       const order = listPanes(tab.layout);
       const i = order.indexOf(tab.focusedPaneId);
       const n = order[(i + delta + order.length) % order.length];
-      updateTab(tab.id, (t) => ({ ...t, focusedPaneId: n, zoomedPaneId: t.zoomedPaneId ? n : null }));
+      updateTab(tab.id, (t) => ({ ...focusIn(t, n), zoomedPaneId: t.zoomedPaneId ? n : null }));
     },
 
     swapWithNext: (delta) => {

@@ -151,7 +151,7 @@ function PaneFrame({ paneId, tab, focused, visible, multi }: { paneId: string; t
         {pane.kind === "terminal" ? (
           <TerminalPane paneId={paneId} focused={focused} visible={visible} />
         ) : (
-          <SftpPane paneId={paneId} connId={pane.connId} gen={pane.gen} visible={visible} />
+          <SftpPane paneId={paneId} connId={pane.connId} gen={pane.gen} focused={focused} visible={visible} />
         )}
       </div>
     </div>

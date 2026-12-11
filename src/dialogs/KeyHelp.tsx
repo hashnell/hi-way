@@ -35,9 +35,11 @@ const DIRECT_KEYS: [string, string][] = [
   ["Ctrl+Shift+B", "SFTP: synchronized browsing on / off"],
   ["Enter / double-click", "SFTP: open the file in Notepad (remote: saves upload back)"],
   ["F5 (nothing selected) / Ctrl+R", "SFTP: refresh the folder"],
+  ["Alt+↑ / Backspace", "SFTP: up to the parent folder"],
+  ["Alt+← / Alt+→", "SFTP: back / forward through the folders you opened"],
   ["Ctrl+= / Ctrl+- / Ctrl+0", "Zoom the whole app in / out / back to 100%"],
   ["Ctrl+Wheel", "Over a terminal: bigger / smaller font in that pane · elsewhere: zoom the app"],
-  ["Alt+Arrows", "Move focus between panes"],
+  ["Alt+Arrows", "Move focus between panes (in an SFTP file list only Alt+↓ does; the prefix + arrows always work)"],
 ];
 
 export function showKeyHelp() {

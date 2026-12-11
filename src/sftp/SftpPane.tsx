@@ -27,7 +27,7 @@ import { Icon } from "../components/Icon";
 import { cls, copyText, errMsg, formatBytes, isTauri } from "../lib/util";
 import { useApp } from "../state/app";
 import type { Bookmark } from "../state/bookmarks";
-import { type MenuItem, showMenu, toast } from "../state/ui";
+import { type MenuItem, anyModalOpen, showMenu, toast } from "../state/ui";
 import { FileList, type FilesDragData } from "./FileList";
 import { applySteps, baseName, crumbs, localJoin, localParent, pathSteps, posixJoin, posixParent, safeLocalName } from "./paths";
 import { openRemoteProperties } from "./PropertiesDialog";
@@ -35,7 +35,19 @@ import { TransferPanel } from "./TransferPanel";
 import { cancelAllForPane, enqueueTransfer } from "./transfers";
 import { useBrowser } from "./useBrowser";
 
-export function SftpPane({ paneId, connId, gen }: { paneId: string; connId: string; gen: number; visible: boolean }) {
+export function SftpPane({
+  paneId,
+  connId,
+  gen,
+  focused,
+  visible,
+}: {
+  paneId: string;
+  connId: string;
+  gen: number;
+  focused: boolean;
+  visible: boolean;
+}) {
   const [sftpId, setSftpId] = useState<string | null>(null);
   const [remoteHome, setRemoteHome] = useState<string>("/");
   const [localHomeDir, setLocalHomeDir] = useState<string>("");
@@ -52,6 +64,20 @@ export function SftpPane({ paneId, connId, gen }: { paneId: string; connId: stri
   localRef.current = local;
   const remoteRef = useRef(remote);
   remoteRef.current = remote;
+
+  // Becoming the active pane (opened, clicked, Alt+arrows, the pane before it closed, its tab
+  // shown) puts the keyboard in a file list: the side last used here, the local one at first.
+  const rootRef = useRef<HTMLDivElement>(null);
+  const lastSide = useRef<"local" | "remote">("local");
+  useEffect(() => {
+    if (!focused || !visible) return;
+    const t = setTimeout(() => {
+      const root = rootRef.current;
+      if (!root || root.contains(document.activeElement) || anyModalOpen()) return;
+      root.querySelector<HTMLElement>(`[data-side="${lastSide.current}"] .fl-body`)?.focus({ preventScroll: true });
+    }, 0);
+    return () => clearTimeout(t);
+  }, [focused, visible]);
 
   // local side init
   useEffect(() => {
@@ -714,6 +740,11 @@ export function SftpPane({ paneId, connId, gen }: { paneId: string; connId: stri
   return (
     <div
       className="sftp"
+      ref={rootRef}
+      onFocus={(e) => {
+        const side = (e.target as HTMLElement).closest<HTMLElement>("[data-side]")?.dataset.side;
+        if (side === "local" || side === "remote") lastSide.current = side;
+      }}
       onKeyDown={(e) => {
         if (e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey && e.code === "KeyB") {
           e.preventDefault();

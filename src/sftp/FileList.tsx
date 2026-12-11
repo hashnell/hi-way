@@ -82,12 +82,28 @@ export function FileList(p: FileListProps) {
     return arr;
   }, [browser.entries, sort]);
 
-  // clear selection when directory changes
+  // clear selection when directory changes. Coming out of a folder (Up, Back…) puts the cursor
+  // (not the selection, so F5 still refreshes) on the folder you were in, like Explorer.
+  const prevPath = useRef("");
   useEffect(() => {
+    const from = prevPath.current;
+    prevPath.current = browser.path;
+    let child: string | null = null;
+    if (from && browser.path) {
+      let c = from;
+      let up = p.parentOf(c);
+      while (up != null && up !== browser.path) {
+        c = up;
+        up = p.parentOf(c);
+      }
+      if (up != null) child = c;
+    }
+    const hit = child != null ? browser.entries.find((r) => r.path === child) : undefined;
     setSelected(new Set());
-    setCursor(null);
-    setAnchor(null);
-  }, [browser.path]);
+    setCursor(hit?.path ?? null);
+    setAnchor(hit?.path ?? null);
+    if (hit) scrollToRow(hit);
+  }, [browser.path]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const parent = browser.path ? p.parentOf(browser.path) : null;
   // only rows on screen count: while another folder loads (list blanked) a selection from the
@@ -175,6 +191,7 @@ export function FileList(p: FileListProps) {
 
   const onKeyDown = (ev: KeyboardEvent) => {
     if (editing) return;
+    if (ev.altKey && ev.key.startsWith("Arrow")) return; // folder history: the handler on .fl below
     const idx = cursor ? rows.findIndex((r) => r.path === cursor) : -1;
     const moveTo = (i: number) => {
       const r = rows[Math.max(0, Math.min(rows.length - 1, i))];
@@ -294,12 +311,29 @@ export function FileList(p: FileListProps) {
       className={cls("fl", isOver && "fl--drop", p.owners && "fl--owners")}
       {...dropProps}
       {...p.dropAttr}
-      // Ctrl+R refreshes this side wherever the focus is in it (list, toolbar, headers…)
+      // claims Alt+Up / Left / Right from the global "move focus between panes" (keybindings.ts)
+      data-file-list=""
+      data-side={side}
+      // keys for this side wherever the focus is in it (list, toolbar, headers…)
       onKeyDown={(ev) => {
+        if ((ev.target as HTMLElement).closest("input, textarea, select")) return;
+        // Ctrl+R: refresh
         if (ev.ctrlKey && !ev.shiftKey && !ev.altKey && !ev.metaKey && ev.code === "KeyR") {
-          if ((ev.target as HTMLElement).closest("input, textarea, select")) return;
           ev.preventDefault();
           void browser.refresh();
+        }
+        // like a browser: Alt+Up the parent folder, Alt+Left / Alt+Right back / forward
+        if (ev.altKey && !ev.ctrlKey && !ev.shiftKey && !ev.metaKey) {
+          if (ev.key === "ArrowUp") {
+            ev.preventDefault();
+            if (parent) void browser.navigate(parent);
+          } else if (ev.key === "ArrowLeft") {
+            ev.preventDefault();
+            void browser.back();
+          } else if (ev.key === "ArrowRight") {
+            ev.preventDefault();
+            void browser.forward();
+          }
         }
       }}
       // clicking a non-interactive spot (column headers, status line…) makes this the active side
@@ -328,7 +362,7 @@ export function FileList(p: FileListProps) {
             ))}
           </select>
         )}
-        <button className="icon-btn" title="Up (Backspace)" disabled={!parent} onClick={() => parent && void browser.navigate(parent)}>
+        <button className="icon-btn" title="Up (Alt+↑ or Backspace)" disabled={!parent} onClick={() => parent && void browser.navigate(parent)}>
           <Icon name="up" size={14} />
         </button>
         <button className="icon-btn" title="Home" onClick={p.onHome}>
