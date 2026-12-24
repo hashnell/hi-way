@@ -1,6 +1,6 @@
 [package]
 name = "hi-way"
-version = "0.1.0"
+version = "0.2.0"
 description = "Hi-Way — SSH / SFTP client"
 authors = ["Doro Labs"]
 license = "MIT OR Apache-2.0"

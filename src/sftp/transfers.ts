@@ -17,6 +17,8 @@ export interface Transfer {
   dst: string;
   /** the user agreed to replace what is at `dst`; without it, finding something there is an error */
   overwrite: boolean;
+  /** an upload that writes into the file at `dst`: programs that have it open keep using it */
+  inPlace?: boolean;
   bytes: number;
   total: number;
   currentFile: string;
@@ -46,7 +48,7 @@ export const useTransfers = create<TransferState>((set) => ({
 const get = () => useTransfers.getState();
 
 export function enqueueTransfer(
-  t: Pick<Transfer, "paneId" | "sftpId" | "dir" | "name" | "src" | "dst" | "overwrite">,
+  t: Pick<Transfer, "paneId" | "sftpId" | "dir" | "name" | "src" | "dst" | "overwrite" | "inPlace">,
   onDone?: () => void,
   /** called when the transfer fails or is cancelled */
   onFail?: () => void,
@@ -120,7 +122,7 @@ function run(t: Transfer) {
   const p: Promise<Downloaded | void> =
     t.dir === "down"
       ? sftpDownload(t.sftpId, t.src, t.dst, t.overwrite, t.id, cb)
-      : sftpUpload(t.sftpId, t.src, t.dst, t.overwrite, t.id, cb);
+      : sftpUpload(t.sftpId, t.src, t.dst, t.overwrite, !!t.inPlace, t.id, cb);
   p.then((r) => {
     if (r?.renamed) {
       toast.info(

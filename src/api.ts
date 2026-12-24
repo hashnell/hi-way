@@ -429,12 +429,14 @@ export const sftpUpload = (
   localPath: string,
   remotePath: string,
   overwrite: boolean,
+  /** with `overwrite`: write into the file that is there, instead of putting a new one in its place */
+  inPlace: boolean,
   transferId: string,
   onProgress: (p: TransferProgress) => void,
 ) => {
   const ch = new Channel<TransferProgress>();
   ch.onmessage = onProgress;
-  return invoke<void>("sftp_upload", { sftpId, localPath, remotePath, overwrite, transferId, onProgress: ch });
+  return invoke<void>("sftp_upload", { sftpId, localPath, remotePath, overwrite, inPlace, transferId, onProgress: ch });
 };
 
 export const transferCancel = (transferId: string) => invoke<void>("transfer_cancel", { transferId });

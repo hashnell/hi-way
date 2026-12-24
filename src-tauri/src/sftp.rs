@@ -1516,12 +1516,24 @@ enum DestKind {
     New,
     /// written beside `target`, which it replaces once complete
     Beside { part: String, target: String, mode: u32 },
-    /// written over the old contents, where the file cannot be replaced as a whole
+    /// written over the old contents: asked for, or the file cannot be replaced as a whole
     InPlace,
 }
 
-/// Opens `remote` for an upload. An existing file is only touched with `overwrite`.
-async fn open_dest(s: &SftpSession, remote: &str, overwrite: bool) -> Result<Dest, String> {
+/// What an upload does with a file that is there already.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Existing {
+    /// leaves it alone; the upload fails
+    Keep,
+    /// replaces it as a whole, by a new file
+    Replace,
+    /// Writes into it. A program that has it open, such as a server with its log, goes on using
+    /// a file that was replaced, which nobody can see anymore. So this is for edited files.
+    Rewrite,
+}
+
+/// Opens `remote` for an upload.
+async fn open_dest(s: &SftpSession, remote: &str, existing: Existing) -> Result<Dest, String> {
     let fail = |e: russh_sftp::client::error::Error| format!("{remote}: {e}");
     let create_new = OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE;
     let refused = match s.open_with_flags(remote.to_string(), create_new).await {
@@ -1537,8 +1549,15 @@ async fn open_dest(s: &SftpSession, remote: &str, overwrite: bool) -> Result<Des
         }
         Err(_) => return Err(fail(refused)),
     };
-    if !overwrite {
-        return Err(format!("{remote} already exists on the server"));
+    match existing {
+        Existing::Keep => return Err(format!("{remote} already exists on the server")),
+        Existing::Replace => {}
+        Existing::Rewrite => {
+            // (one that may not be written to, e.g. read-only, can perhaps be replaced)
+            if let Ok(file) = s.open_with_flags(remote.to_string(), OpenFlags::WRITE | OpenFlags::TRUNCATE).await {
+                return Ok(Dest { file, kind: DestKind::InPlace });
+            }
+        }
     }
     // a link keeps pointing where it does: the file it leads to is the one replaced
     let target = match mode_is_symlink(entry.permissions) {
@@ -1624,13 +1643,13 @@ async fn upload_file(
     s: &SftpSession,
     local: &Path,
     remote: &str,
-    overwrite: bool,
+    existing: Existing,
     guard: &TransferGuard<'_>,
     prog: &mut Progress,
     buf: &mut [u8],
 ) -> Result<(), CopyErr> {
     let mut src = tokio::fs::File::open(local).await.map_err(|e| format!("{}: {e}", local.display()))?;
-    let Dest { file: mut dst, kind } = open_dest(s, remote, overwrite).await?;
+    let Dest { file: mut dst, kind } = open_dest(s, remote, existing).await?;
     let res: Result<(), CopyErr> = async {
         loop {
             if guard.cancelled() {
@@ -1672,7 +1691,7 @@ async fn upload_file(
                 CopyErr::Cancelled => format!("{remote}: cancelled"),
                 CopyErr::Failed(e) => e,
             };
-            Err(CopyErr::Failed(format!("{why}. This file could only be overwritten in place: the one on the server is now incomplete")))
+            Err(CopyErr::Failed(format!("{why}. This file was overwritten in place: the one on the server is now incomplete")))
         }
     }
 }
@@ -1757,6 +1776,7 @@ async fn download(
 }
 
 /// `overwrite`: the user agreed to replace what is at `remote_path`; without it that is an error.
+/// `in_place`: then write into that file instead of replacing it (see `Existing::Rewrite`).
 #[tauri::command]
 pub async fn sftp_upload(
     st: State<'_, SftpState>,
@@ -1764,19 +1784,25 @@ pub async fn sftp_upload(
     local_path: String,
     remote_path: String,
     overwrite: bool,
+    in_place: bool,
     transfer_id: String,
     on_progress: Channel<TransferProgress>,
 ) -> Result<(), String> {
     let s = st.get(&sftp_id)?;
     let guard = TransferGuard::new(&st, &transfer_id);
-    upload(&s, Path::new(&local_path), &remote_path, overwrite, &guard, on_progress).await
+    let existing = match (overwrite, in_place) {
+        (false, _) => Existing::Keep,
+        (true, false) => Existing::Replace,
+        (true, true) => Existing::Rewrite,
+    };
+    upload(&s, Path::new(&local_path), &remote_path, existing, &guard, on_progress).await
 }
 
 async fn upload(
     s: &SftpSession,
     local: &Path,
     remote: &str,
-    overwrite: bool,
+    existing: Existing,
     guard: &TransferGuard<'_>,
     on_progress: Channel<TransferProgress>,
 ) -> Result<(), String> {
@@ -1785,7 +1811,7 @@ async fn upload(
         .await
         .map_err(es)??;
     // (a single file is checked when it is opened)
-    if !overwrite && !plan.dirs.is_empty() && s.symlink_metadata(remote.to_string()).await.is_ok() {
+    if existing == Existing::Keep && !plan.dirs.is_empty() && s.symlink_metadata(remote.to_string()).await.is_ok() {
         return Err(format!("{remote} already exists on the server"));
     }
     let mut prog = Progress::new(on_progress, &guard.id, plan.total);
@@ -1810,7 +1836,7 @@ async fn upload(
             }
             let name = src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             prog.file(&name);
-            upload_file(s, src, dst, overwrite, guard, &mut prog, &mut buf).await?;
+            upload_file(s, src, dst, existing, guard, &mut prog, &mut buf).await?;
             set_remote_times(s, dst, *times).await;
         }
         // folders last, innermost first: writing into a folder changes its modification time

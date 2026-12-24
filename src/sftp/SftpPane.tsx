@@ -440,7 +440,8 @@ export function SftpPane({
           if (m == null || m === ed.mtime || ed.busy) return;
           ed.busy = true;
           enqueueTransfer(
-            { paneId, sftpId: sid, dir: "up", name: ed.name, src: ed.local, dst: ed.remote, overwrite: true },
+            // in place: a server goes on writing to a log that was emptied here, not to a deleted one
+            { paneId, sftpId: sid, dir: "up", name: ed.name, src: ed.local, dst: ed.remote, overwrite: true, inPlace: true },
             () => {
               ed.mtime = m;
               ed.busy = false;

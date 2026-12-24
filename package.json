@@ -1,7 +1,7 @@
 {
   "name": "hi-way",
   "private": true,
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Hi-Way — SSH / SFTP client for Windows (Tauri + React + xterm.js)",
   "license": "MIT OR Apache-2.0",
   "author": "Doro Labs",

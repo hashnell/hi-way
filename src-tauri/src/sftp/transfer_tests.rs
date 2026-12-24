@@ -37,6 +37,8 @@ struct Disk {
     full_after: Option<usize>,
     /// a file gives this many bytes, then reading fails
     unreadable_after: Option<u64>,
+    /// how many new files were made
+    made: usize,
     /// a plain rename of the finished upload fails
     part_is_stuck: bool,
 }
@@ -107,6 +109,9 @@ impl russh_sftp::server::Handler for Fake {
             }
             let mode = attrs.permissions.unwrap_or(0o666) & 0o777 & !0o022; // umask 022
             d.put(&path, b"", FILE | mode, ME);
+            d.made += 1;
+        } else if flags.contains(OpenFlags::WRITE) && d.nodes[&path].mode & 0o222 == 0 {
+            return Err(StatusCode::PermissionDenied);
         } else if flags.contains(OpenFlags::TRUNCATE) {
             d.nodes.get_mut(&path).unwrap().data.clear();
         }
@@ -242,6 +247,10 @@ const TARGET: &str = "/srv/app.conf";
 const OLD: &[u8] = b"the old contents, quite a bit longer than the new";
 const NEW: &[u8] = b"the new contents";
 
+fn replace(overwrite: bool) -> Existing {
+    if overwrite { Existing::Replace } else { Existing::Keep }
+}
+
 impl Rig {
     async fn new(setup: impl FnOnce(&mut Disk)) -> Rig {
         let mut disk = Disk::default();
@@ -256,13 +265,17 @@ impl Rig {
     }
 
     async fn up(&self, overwrite: bool, cancelled: bool) -> Result<(), String> {
+        self.up_onto(replace(overwrite), cancelled).await
+    }
+
+    async fn up_onto(&self, existing: Existing, cancelled: bool) -> Result<(), String> {
         let local = self.dir.join("app.conf");
         std::fs::write(&local, NEW).unwrap();
         let st = SftpState::default();
         let guard = TransferGuard::new(&st, "t");
         guard.flag.store(cancelled, Ordering::Relaxed);
         let mut prog = Progress::new(Channel::new(|_| Ok(())), "t", 0);
-        finish(upload_file(&self.s, &local, TARGET, overwrite, &guard, &mut prog, &mut vec![0; CHUNK]).await)
+        finish(upload_file(&self.s, &local, TARGET, existing, &guard, &mut prog, &mut vec![0; CHUNK]).await)
     }
 
     async fn down(&self, remote: &str, name: &str, overwrite: bool) -> Result<Downloaded, String> {
@@ -352,7 +365,7 @@ async fn an_upload_replaces_nothing_unasked() {
     std::fs::write(src.join("a"), b"x").unwrap();
     let st = SftpState::default();
     let guard = TransferGuard::new(&st, "t");
-    let go = |overwrite| upload(&r.s, &src, "/srv/dir", overwrite, &guard, Channel::new(|_| Ok(())));
+    let go = |overwrite| upload(&r.s, &src, "/srv/dir", replace(overwrite), &guard, Channel::new(|_| Ok(())));
     assert!(go(false).await.unwrap_err().contains("already exists"));
     assert_eq!(r.paths(), ["/srv/dir"]);
     go(true).await.unwrap();
@@ -386,6 +399,43 @@ async fn files_that_cannot_be_replaced_are_overwritten_in_place() {
         let e = Rig::new(setup(None)).await.up(true, true).await.unwrap_err();
         assert!(e.contains("is now incomplete") && !e.contains(CANCELLED), "{what}: {e}");
     }
+}
+
+/// A server that has its log open goes on writing to that very file, so it must stay the one there.
+#[tokio::test]
+async fn an_edited_file_is_written_into_not_replaced() {
+    let made = |r: &Rig| r.disk.lock().unwrap().made;
+    let (mode, owner) = (FILE | 0o640, (0, 5005));
+    let r = Rig::new(existing(mode, owner)).await;
+    r.up_onto(Existing::Rewrite, false).await.unwrap();
+    assert_eq!(r.node(TARGET), Node { data: NEW.into(), mode, owner });
+    assert_eq!((made(&r), r.paths()), (0, vec![TARGET.to_string()]));
+
+    // an ordinary upload does replace it
+    let r = Rig::new(existing(FILE | 0o640, ME)).await;
+    r.up(true, false).await.unwrap();
+    assert_eq!(made(&r), 1);
+
+    // one that may not be written to is replaced after all, and keeps its permissions
+    let r = Rig::new(existing(FILE | 0o444, ME)).await;
+    r.up_onto(Existing::Rewrite, false).await.unwrap();
+    assert_eq!(r.node(TARGET), Node { data: NEW.into(), mode: FILE | 0o444, owner: ME });
+    assert_eq!((made(&r), r.paths()), (1, vec![TARGET.to_string()]));
+
+    // through a link: the file it leads to
+    let r = Rig::new(|d| {
+        d.put(TARGET, b"/var/log/real.log", LINK | 0o777, ME);
+        d.put("/var/log/real.log", OLD, FILE | 0o644, ME);
+    })
+    .await;
+    r.up_onto(Existing::Rewrite, false).await.unwrap();
+    assert_eq!((made(&r), r.node("/var/log/real.log").data), (0, NEW.to_vec()));
+    assert_eq!(r.node(TARGET).mode, LINK | 0o777);
+
+    // deleted on the server meanwhile: made anew
+    let r = Rig::new(|_| {}).await;
+    r.up_onto(Existing::Rewrite, false).await.unwrap();
+    assert_eq!(r.node(TARGET).data, NEW);
 }
 
 #[tokio::test]
@@ -480,6 +530,23 @@ async fn real_server_replaces_files_whole() {
             None => p,
         }
     };
+    // a program has its log open while that is emptied in the editor: what it writes next shows
+    {
+        use std::io::Write;
+        let path = remote_dir.join("error.log");
+        std::fs::write(&path, OLD).unwrap();
+        let mut log = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        let empty = dir.join("error.log");
+        std::fs::write(&empty, b"").unwrap();
+        let st = SftpState::default();
+        let guard = TransferGuard::new(&st, "log");
+        upload(&s, &empty, &at("error.log"), Existing::Rewrite, &guard, Channel::new(|_| Ok(()))).await.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"");
+        log.write_all(b"next line").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"next line");
+        drop(log);
+        std::fs::remove_file(&path).unwrap();
+    }
     let names = || {
         let mut v: Vec<_> = std::fs::read_dir(&remote_dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
         v.sort();
@@ -493,7 +560,7 @@ async fn real_server_replaces_files_whole() {
         async move {
             let guard = TransferGuard::new(st, &to);
             guard.flag.store(cancel, Ordering::Relaxed);
-            upload(s, local, &to, overwrite, &guard, Channel::new(|_| Ok(()))).await
+            upload(s, local, &to, replace(overwrite), &guard, Channel::new(|_| Ok(()))).await
         }
     };
 
@@ -506,7 +573,7 @@ async fn real_server_replaces_files_whole() {
     assert_eq!(std::fs::read(remote_dir.join("old")).unwrap(), OLD);
     let old = s.metadata(at("old")).await.unwrap();
     // which way the upload goes, not only how it ends
-    let d = open_dest(&s, &at("old"), true).await.unwrap();
+    let d = open_dest(&s, &at("old"), Existing::Replace).await.unwrap();
     let DestKind::Beside { part, .. } = d.kind else { panic!("would be overwritten in place") };
     drop(d.file);
     s.remove_file(part).await.unwrap();
