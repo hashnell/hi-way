@@ -2,16 +2,21 @@ import { useLayoutEffect, useRef, useState } from "react";
 import { useDnd } from "../lib/dnd";
 import { cls } from "../lib/util";
 import { useUi } from "../state/ui";
+import { useVault } from "../state/vault";
 
 export function ModalHost() {
   const modals = useUi((s) => s.modals);
   const closeModal = useUi((s) => s.closeModal);
+  // Dialogs stay as they are behind the lock screen, with what was typed in them; ones that come
+  // up meanwhile (a host key question…) wait there too.
+  const locked = useVault((s) => s.state !== "unlocked");
   return (
     <>
       {modals.map((m, i) => (
         <div
           key={m.id}
           className={cls("modal-backdrop", i < modals.length - 1 && "modal-backdrop--under")}
+          style={{ display: locked && !m.overLock ? "none" : undefined }}
         >
           {m.render(() => closeModal(m.id))}
         </div>

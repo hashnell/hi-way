@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { type HostKeyPrompt, sshHostkeyRespond } from "../api";
 import { openModal, toast } from "../state/ui";
+import { useVault } from "../state/vault";
 import { Modal } from "./Modal";
 
 /**
@@ -17,7 +18,10 @@ function respond(p: HostKeyPrompt, accept: boolean, remember: boolean) {
 
 function useArmed(): boolean {
   const [armed, setArmed] = useState(false);
+  // hidden behind the lock screen nobody is looking at it: the wait starts when it is shown
+  const hidden = useVault((s) => s.state !== "unlocked");
   useEffect(() => {
+    if (hidden) return setArmed(false);
     if (armed) return;
     let timer = window.setTimeout(() => setArmed(true), ARM_DELAY_MS);
     const restart = () => {
@@ -29,8 +33,8 @@ function useArmed(): boolean {
       window.clearTimeout(timer);
       window.removeEventListener("keydown", restart, true);
     };
-  }, [armed]);
-  return armed;
+  }, [armed, hidden]);
+  return armed && !hidden;
 }
 
 function HostKeyBody({ p, answer }: { p: HostKeyPrompt; answer: (accept: boolean, remember: boolean) => void }) {

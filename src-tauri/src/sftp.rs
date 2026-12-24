@@ -1,7 +1,7 @@
 //! SFTP + local filesystem commands.
 //! Contract: see ../../src/api.ts (FileEntry, TransferProgress, sftp_* / local_* / transfer_cancel).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::path::{Component, Path, PathBuf};
 use std::pin::Pin;
@@ -10,8 +10,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use russh::ChannelMsg;
+use russh_sftp::client::fs::File as RemoteFile;
 use russh_sftp::client::{Config as SftpConfig, SftpSession};
-use russh_sftp::protocol::FileAttributes;
+use russh_sftp::protocol::{FileAttributes, OpenFlags, StatusCode};
 use serde::{Deserialize, Serialize};
 use tauri::ipc::Channel;
 use tauri::State;
@@ -1241,11 +1242,13 @@ struct Plan<S, D> {
     dirs: Vec<(D, Times)>,
     files: Vec<(S, D, u64, Times)>,
     total: u64,
+    /// items that get another name than their own (see `distinct_names`)
+    renamed: u64,
 }
 
 impl<S, D> Plan<S, D> {
     fn new() -> Self {
-        Self { dirs: Vec::new(), files: Vec::new(), total: 0 }
+        Self { dirs: Vec::new(), files: Vec::new(), total: 0, renamed: 0 }
     }
     fn file(&mut self, src: S, dst: D, size: u64, t: Times) {
         self.total += size;
@@ -1262,6 +1265,42 @@ impl From<String> for CopyErr {
     fn from(s: String) -> Self {
         CopyErr::Failed(s)
     }
+}
+
+/// The form in which two names are one file on this PC: Windows and macOS ignore letter case.
+/// (Upper case first, so that letters with more than one lower-case form meet too.)
+fn name_key(n: &str) -> String {
+    if cfg!(any(windows, target_os = "macos")) { n.to_uppercase().to_lowercase() } else { n.to_string() }
+}
+
+/// Names for the items `(name, is folder)` of one folder such that no two are the same file here.
+/// A server can hold both `README` and `readme`, or `a:b` and `a_b` (one name once made safe):
+/// the later one becomes `readme (2)`, instead of silently replacing the first.
+/// Keep in sync with `distinctNames` in src/sftp/paths.ts.
+fn distinct_names(items: &[(String, bool)]) -> Vec<String> {
+    let mut used = HashSet::new();
+    let taken: Vec<bool> = items.iter().map(|(n, _)| !used.insert(name_key(n))).collect();
+    items
+        .iter()
+        .zip(taken)
+        .map(|((name, is_dir), taken)| {
+            if !taken {
+                return name.clone();
+            }
+            let (stem, ext) = match name.rfind('.') {
+                Some(i) if i > 0 && !is_dir => name.split_at(i),
+                _ => (name.as_str(), ""),
+            };
+            let mut n = 2;
+            loop {
+                let candidate = format!("{stem} ({n}){ext}");
+                if used.insert(name_key(&candidate)) {
+                    return candidate;
+                }
+                n += 1;
+            }
+        })
+        .collect()
 }
 
 /// Walk a remote tree. Symlinks to files are followed; symlinked directories inside the
@@ -1289,18 +1328,23 @@ async fn plan_download(
             return Err(format!("{rdir}: directory tree is deeper than {MAX_DOWNLOAD_DEPTH} levels"));
         }
         plan.dirs.push((ldir.clone(), times));
-        let entries = s.read_dir(rdir.clone()).await.map_err(|e| format!("{rdir}: {e}"))?;
-        for e in entries {
-            if plan.dirs.len() + plan.files.len() + stack.len() > MAX_DOWNLOAD_ENTRIES {
-                return Err(format!("{remote}: more than {MAX_DOWNLOAD_ENTRIES} files and folders — download it in parts"));
-            }
+        let mut entries = Vec::new();
+        for e in s.read_dir(rdir.clone()).await.map_err(|e| format!("{rdir}: {e}"))? {
             let name = e.file_name();
             if name == "." || name == ".." {
                 continue;
             }
+            let safe = safe_local_name(&name).map_err(|e| format!("{rdir}: {e}"))?;
+            entries.push((name, safe, e.metadata()));
+        }
+        entries.sort_by(|a, b| a.0.cmp(&b.0)); // the same item gets the same name every time
+        let items: Vec<(String, bool)> = entries.iter().map(|(_, safe, a)| (safe.clone(), mode_is_dir(a.permissions))).collect();
+        for ((name, safe, attrs), lname) in entries.into_iter().zip(distinct_names(&items)) {
+            if plan.dirs.len() + plan.files.len() + stack.len() > MAX_DOWNLOAD_ENTRIES {
+                return Err(format!("{remote}: more than {MAX_DOWNLOAD_ENTRIES} files and folders — download it in parts"));
+            }
             let rpath = join_posix(&rdir, &name);
-            let lpath = ldir.join(safe_local_name(&name).map_err(|e| format!("{rdir}: {e}"))?);
-            let attrs = e.metadata();
+            let lpath = ldir.join(&lname);
             if mode_is_symlink(attrs.permissions) {
                 match s.metadata(rpath.clone()).await {
                     Ok(t) if mode_is_dir(t.permissions) => continue,
@@ -1312,6 +1356,7 @@ async fn plan_download(
             } else {
                 plan.file(rpath, lpath, attrs.size.unwrap_or(0), Times::of_remote(&attrs));
             }
+            plan.renamed += u64::from(lname != safe);
         }
     }
     Ok(plan)
@@ -1355,17 +1400,65 @@ fn plan_upload_blocking(local: &Path, remote: &str) -> Result<Plan<PathBuf, Stri
     Ok(plan)
 }
 
+/// A name for a file that is still being written. It is made in the folder of the file it will
+/// become, so that taking its place is a mere rename.
+pub(crate) fn part_name() -> String {
+    format!(".hiway-{}.part", &uuid::Uuid::new_v4().simple().to_string()[..8])
+}
+
+/// A name made by `part_name`.
+pub(crate) fn is_part_name(n: &str) -> bool {
+    n.starts_with(".hiway-") && n.ends_with(".part")
+}
+
+/// Gives a completed download its real name, replacing the file that has it now (only with
+/// `overwrite`: another download may have put one there meanwhile).
+async fn put_in_place(part: &Path, target: &Path, overwrite: bool) -> std::io::Result<()> {
+    if !overwrite && tokio::fs::symlink_metadata(target).await.is_ok() {
+        return Err(std::io::ErrorKind::AlreadyExists.into());
+    }
+    let mut tries = 0;
+    loop {
+        match tokio::fs::rename(part, target).await {
+            // virus scanners and indexers like to open a file the moment it is written
+            Err(e) if tries < 10 && (e.kind() == std::io::ErrorKind::PermissionDenied || e.raw_os_error() == Some(32)) => {
+                tries += 1;
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            r => return r,
+        }
+    }
+}
+
+/// Downloads one file. It is written under another name and only replaces what is at `local`
+/// once it is complete: a failed or cancelled download leaves that as it was.
 async fn download_file(
     s: &SftpSession,
     remote: &str,
     local: &Path,
+    overwrite: bool,
     guard: &TransferGuard<'_>,
     prog: &mut Progress,
     buf: &mut [u8],
 ) -> Result<(), CopyErr> {
     let mut src = s.open(remote.to_string()).await.map_err(|e| format!("{remote}: {e}"))?;
-    let mut dst = tokio::fs::File::create(local).await.map_err(|e| format!("{}: {e}", local.display()))?;
-    let res: Result<(), CopyErr> = async {
+    // a link keeps pointing where it does: the file it leads to is the one replaced
+    let is_link = tokio::fs::symlink_metadata(local).await.is_ok_and(|m| m.file_type().is_symlink());
+    let target = match is_link {
+        true => tokio::fs::canonicalize(local).await.unwrap_or_else(|_| local.to_path_buf()),
+        false => local.to_path_buf(),
+    };
+    if tokio::fs::metadata(&target).await.is_ok_and(|m| m.is_dir()) {
+        return Err(format!("{}: there is a folder of this name", local.display()).into());
+    }
+    let part = target.with_file_name(part_name());
+    let mut dst = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&part)
+        .await
+        .map_err(|e| format!("{}: {e}", local.display()))?;
+    let mut res: Result<(), CopyErr> = async {
         loop {
             if guard.cancelled() {
                 return Err(CopyErr::Cancelled);
@@ -1395,22 +1488,149 @@ async fn download_file(
     let _ = src.close().await;
     // closed for sure before its times are set (a late close could stamp "now" on it)
     drop(dst.into_std().await);
+    if res.is_ok() {
+        res = put_in_place(&part, &target, overwrite).await.map_err(|e| format!("cannot replace {}: {e}", local.display()).into());
+    }
     if res.is_err() {
-        let _ = tokio::fs::remove_file(local).await;
+        let _ = tokio::fs::remove_file(&part).await;
     }
     res
 }
 
+/// `name` in the folder of the remote path `p`.
+fn posix_sibling(p: &str, name: &str) -> String {
+    match p.rfind('/') {
+        Some(i) => format!("{}{name}", &p[..=i]),
+        None => name.to_string(),
+    }
+}
+
+/// A remote file open for an upload.
+struct Dest {
+    file: RemoteFile,
+    kind: DestKind,
+}
+
+enum DestKind {
+    /// nothing had this name before
+    New,
+    /// written beside `target`, which it replaces once complete
+    Beside { part: String, target: String, mode: u32 },
+    /// written over the old contents, where the file cannot be replaced as a whole
+    InPlace,
+}
+
+/// Opens `remote` for an upload. An existing file is only touched with `overwrite`.
+async fn open_dest(s: &SftpSession, remote: &str, overwrite: bool) -> Result<Dest, String> {
+    let fail = |e: russh_sftp::client::error::Error| format!("{remote}: {e}");
+    let create_new = OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE;
+    let refused = match s.open_with_flags(remote.to_string(), create_new).await {
+        Ok(file) => return Ok(Dest { file, kind: DestKind::New }),
+        Err(e) => e,
+    };
+    let entry = match s.symlink_metadata(remote.to_string()).await {
+        Ok(a) => a,
+        // nothing there, so it was refused for another reason: perhaps a server without EXCLUDE
+        Err(russh_sftp::client::error::Error::Status(st)) if st.status_code == StatusCode::NoSuchFile => {
+            let file = s.create(remote.to_string()).await.map_err(fail)?;
+            return Ok(Dest { file, kind: DestKind::New });
+        }
+        Err(_) => return Err(fail(refused)),
+    };
+    if !overwrite {
+        return Err(format!("{remote} already exists on the server"));
+    }
+    // a link keeps pointing where it does: the file it leads to is the one replaced
+    let target = match mode_is_symlink(entry.permissions) {
+        true => s.canonicalize(remote.to_string()).await.ok().map(|p| p.to_string()),
+        false => Some(remote.to_string()),
+    };
+    if let Some(target) = target {
+        if let Ok(old) = s.metadata(target.clone()).await {
+            if mode_is_dir(old.permissions) {
+                return Err(format!("{remote}: there is a folder of this name on the server"));
+            }
+            if let Some(d) = open_beside(s, target, &old).await {
+                return Ok(d);
+            }
+        }
+    }
+    let file = s.create(remote.to_string()).await.map_err(fail)?;
+    Ok(Dest { file, kind: DestKind::InPlace })
+}
+
+/// Opens a new file that can take the place of `target`: in the same folder, with the same
+/// owner, group and permissions. None if that cannot be had (the folder is not writable, the
+/// file belongs to someone else, it is a device, …).
+async fn open_beside(s: &SftpSession, target: String, old: &FileAttributes) -> Option<Dest> {
+    if old.permissions? & 0o170000 != 0o100000 {
+        return None; // not a regular file
+    }
+    let mode = old.permissions? & 0o7777;
+    let part = posix_sibling(&target, &part_name());
+    let attrs = |permissions, uid, gid| FileAttributes { permissions, uid, gid, ..FileAttributes::empty() };
+    let same = |a: &FileAttributes| a.permissions.map(|m| m & 0o7777) == Some(mode) && (a.uid, a.gid) == (old.uid, old.gid);
+    let create_new = OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE;
+    let mut file = s.open_with_flags_and_attributes(part.clone(), create_new, attrs(Some(mode & 0o777), None, None)).await.ok()?;
+    let fits: Option<bool> = async {
+        let now = s.metadata(part.clone()).await.ok()?;
+        if same(&now) {
+            return Some(true);
+        }
+        if (now.uid, now.gid) != (old.uid, old.gid) {
+            // SFTP v3 sets both together; before the permissions, which a chown can change
+            s.set_metadata(part.clone(), attrs(None, Some(old.uid?), Some(old.gid?))).await.ok()?;
+        }
+        s.set_metadata(part.clone(), attrs(Some(mode), None, None)).await.ok()?;
+        Some(same(&s.metadata(part.clone()).await.ok()?))
+    }
+    .await;
+    if fits != Some(true) {
+        let _ = file.shutdown().await;
+        let _ = s.remove_file(part).await;
+        return None;
+    }
+    Some(Dest { file, kind: DestKind::Beside { part, target, mode } })
+}
+
+/// Renames the complete `part` to `target`, replacing the file there.
+async fn take_place(s: &SftpSession, part: &str, target: &str, mode: u32) -> Result<(), String> {
+    let fail = |e: russh_sftp::client::error::Error| format!("cannot replace {target}: {e}");
+    if mode & 0o6000 != 0 {
+        // writing to a file can clear its set-user/group-ID bits
+        let a = FileAttributes { permissions: Some(mode), ..FileAttributes::empty() };
+        s.set_metadata(part.to_string(), a).await.map_err(fail)?;
+    }
+    if s.posix_rename(part.to_string(), target.to_string()).await.map_err(fail)? {
+        return Ok(());
+    }
+    // A plain SFTP rename never replaces a file: move the old one out of the way first, and
+    // back again if the new one cannot take its place.
+    let old = posix_sibling(target, &part_name().replace(".part", ".old"));
+    s.rename(target.to_string(), old.clone()).await.map_err(fail)?;
+    if let Err(e) = s.rename(part.to_string(), target.to_string()).await {
+        return Err(match s.rename(old.clone(), target.to_string()).await {
+            Ok(()) => fail(e),
+            Err(_) => format!("{}. The previous version is now {old}", fail(e)),
+        });
+    }
+    let _ = s.remove_file(old).await;
+    Ok(())
+}
+
+/// Uploads one file. An existing file is replaced only once the new one is complete, so a
+/// failed or cancelled upload leaves it as it was (or says so where that is not possible).
 async fn upload_file(
     s: &SftpSession,
     local: &Path,
     remote: &str,
+    overwrite: bool,
     guard: &TransferGuard<'_>,
     prog: &mut Progress,
     buf: &mut [u8],
 ) -> Result<(), CopyErr> {
     let mut src = tokio::fs::File::open(local).await.map_err(|e| format!("{}: {e}", local.display()))?;
-    let mut dst = s.create(remote.to_string()).await.map_err(|e| format!("{remote}: {e}"))?;
+    let Dest { file: mut dst, kind } = open_dest(s, remote, overwrite).await?;
     let res: Result<(), CopyErr> = async {
         loop {
             if guard.cancelled() {
@@ -1429,11 +1649,32 @@ async fn upload_file(
         Ok(())
     }
     .await;
-    if res.is_err() {
-        drop(dst); // closes the handle (fire-and-forget) before removing
-        let _ = s.remove_file(remote.to_string()).await;
+    drop(dst); // after an error: closes the handle (fire-and-forget) before removing
+    match (res, kind) {
+        (Ok(()), DestKind::New | DestKind::InPlace) => Ok(()),
+        (Ok(()), DestKind::Beside { part, target, mode }) => {
+            let done = take_place(s, &part, &target, mode).await;
+            if done.is_err() {
+                let _ = s.remove_file(part).await;
+            }
+            Ok(done?)
+        }
+        (Err(e), DestKind::New) => {
+            let _ = s.remove_file(remote.to_string()).await;
+            Err(e)
+        }
+        (Err(e), DestKind::Beside { part, .. }) => {
+            let _ = s.remove_file(part).await;
+            Err(e)
+        }
+        (Err(e), DestKind::InPlace) => {
+            let why = match e {
+                CopyErr::Cancelled => format!("{remote}: cancelled"),
+                CopyErr::Failed(e) => e,
+            };
+            Err(CopyErr::Failed(format!("{why}. This file could only be overwritten in place: the one on the server is now incomplete")))
+        }
     }
-    res
 }
 
 fn finish(res: Result<(), CopyErr>) -> Result<(), String> {
@@ -1444,21 +1685,42 @@ fn finish(res: Result<(), CopyErr>) -> Result<(), String> {
     }
 }
 
+#[derive(Serialize, Debug, PartialEq)]
+pub struct Downloaded {
+    /// items inside a folder that were given another name, as theirs were not distinct here
+    renamed: u64,
+}
+
+/// `overwrite`: the user agreed to replace what is at `local_path`; without it that is an error.
 #[tauri::command]
 pub async fn sftp_download(
     st: State<'_, SftpState>,
     sftp_id: String,
     remote_path: String,
     local_path: String,
+    overwrite: bool,
     transfer_id: String,
     on_progress: Channel<TransferProgress>,
-) -> Result<(), String> {
+) -> Result<Downloaded, String> {
     let s = st.get(&sftp_id)?;
-    let local_root = PathBuf::from(&local_path);
-    check_local_target(&local_root)?;
     let guard = TransferGuard::new(&st, &transfer_id);
-    let plan = plan_download(&s, &remote_path, &local_root, &guard).await?;
-    let mut prog = Progress::new(on_progress, &transfer_id, plan.total);
+    download(&s, &remote_path, Path::new(&local_path), overwrite, &guard, on_progress).await
+}
+
+async fn download(
+    s: &SftpSession,
+    remote: &str,
+    local: &Path,
+    overwrite: bool,
+    guard: &TransferGuard<'_>,
+    on_progress: Channel<TransferProgress>,
+) -> Result<Downloaded, String> {
+    check_local_target(local)?;
+    if !overwrite && tokio::fs::symlink_metadata(local).await.is_ok() {
+        return Err(format!("{} already exists", local.display()));
+    }
+    let plan = plan_download(s, remote, local, guard).await?;
+    let mut prog = Progress::new(on_progress, &guard.id, plan.total);
 
     let res: Result<(), CopyErr> = async {
         for (d, _) in &plan.dirs {
@@ -1478,7 +1740,7 @@ pub async fn sftp_download(
                 }
             }
             prog.file(posix_basename(src));
-            download_file(&s, src, dst, &guard, &mut prog, &mut buf).await?;
+            download_file(s, src, dst, overwrite, guard, &mut prog, &mut buf).await?;
             set_local_times(dst, *times).await;
         }
         // folders last, innermost first: writing into a folder changes its modification time
@@ -1491,26 +1753,42 @@ pub async fn sftp_download(
     if res.is_ok() {
         prog.done();
     }
-    finish(res)
+    finish(res).map(|()| Downloaded { renamed: plan.renamed })
 }
 
+/// `overwrite`: the user agreed to replace what is at `remote_path`; without it that is an error.
 #[tauri::command]
 pub async fn sftp_upload(
     st: State<'_, SftpState>,
     sftp_id: String,
     local_path: String,
     remote_path: String,
+    overwrite: bool,
     transfer_id: String,
     on_progress: Channel<TransferProgress>,
 ) -> Result<(), String> {
     let s = st.get(&sftp_id)?;
     let guard = TransferGuard::new(&st, &transfer_id);
-    let local_root = PathBuf::from(&local_path);
-    let remote_root = remote_path.clone();
+    upload(&s, Path::new(&local_path), &remote_path, overwrite, &guard, on_progress).await
+}
+
+async fn upload(
+    s: &SftpSession,
+    local: &Path,
+    remote: &str,
+    overwrite: bool,
+    guard: &TransferGuard<'_>,
+    on_progress: Channel<TransferProgress>,
+) -> Result<(), String> {
+    let (local_root, remote_root) = (local.to_path_buf(), remote.to_string());
     let plan = tokio::task::spawn_blocking(move || plan_upload_blocking(&local_root, &remote_root))
         .await
         .map_err(es)??;
-    let mut prog = Progress::new(on_progress, &transfer_id, plan.total);
+    // (a single file is checked when it is opened)
+    if !overwrite && !plan.dirs.is_empty() && s.symlink_metadata(remote.to_string()).await.is_ok() {
+        return Err(format!("{remote} already exists on the server"));
+    }
+    let mut prog = Progress::new(on_progress, &guard.id, plan.total);
 
     let res: Result<(), CopyErr> = async {
         for (d, _) in &plan.dirs {
@@ -1532,12 +1810,12 @@ pub async fn sftp_upload(
             }
             let name = src.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             prog.file(&name);
-            upload_file(&s, src, dst, &guard, &mut prog, &mut buf).await?;
-            set_remote_times(&s, dst, *times).await;
+            upload_file(s, src, dst, overwrite, guard, &mut prog, &mut buf).await?;
+            set_remote_times(s, dst, *times).await;
         }
         // folders last, innermost first: writing into a folder changes its modification time
         for (d, times) in plan.dirs.iter().rev() {
-            set_remote_times(&s, d, *times).await;
+            set_remote_times(s, d, *times).await;
         }
         Ok(())
     }
@@ -1667,46 +1945,6 @@ pub async fn local_remove(paths: Vec<String>) -> Result<(), String> {
 
 // ───────────────────────── open in editor (Notepad) ─────────────────────────
 
-/// Root of the temp folders that hold remote files opened for editing.
-fn edit_root() -> PathBuf {
-    std::env::temp_dir().join("hi-way-edit")
-}
-
-/// A fresh, private temp path for editing the remote file `name` (one folder per file, so
-/// two files with the same name never collide). The name is sanitized like a download.
-#[tauri::command]
-pub fn edit_temp_file(name: String) -> Result<String, String> {
-    let n = safe_local_name(&name)?;
-    let dir = edit_root().join(uuid::Uuid::new_v4().to_string());
-    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    Ok(dir.join(n).to_string_lossy().into_owned())
-}
-
-/// The per-file folder of a path made by `edit_temp_file`, i.e. exactly
-/// `<edit_root>\<uuid>\<name>` → `<edit_root>\<uuid>`; None for anything else.
-/// `Path::parent` is purely lexical, so a plain "grandparent is edit_root" check also accepts
-/// `<edit_root>\..\x` — whose parent `<edit_root>\..` is the whole temp folder.
-fn edit_dir_of(p: &Path) -> Option<&Path> {
-    let rest = p.strip_prefix(edit_root()).ok()?;
-    let mut comps = rest.components();
-    let (Some(Component::Normal(dir)), Some(Component::Normal(_)), None) = (comps.next(), comps.next(), comps.next()) else {
-        return None;
-    };
-    uuid::Uuid::parse_str(dir.to_str()?).ok()?;
-    p.parent()
-}
-
-/// Removes the temp folder of a file made by `edit_temp_file` (refuses anything else).
-#[tauri::command]
-pub fn edit_temp_cleanup(path: String) -> Result<(), String> {
-    let dir = edit_dir_of(Path::new(&path)).ok_or("not an edit temp file")?;
-    match std::fs::remove_dir_all(dir) {
-        Ok(()) => Ok(()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(e) => Err(format!("{}: {e}", dir.display())),
-    }
-}
-
 /// Last-modified time of a local file in milliseconds, or None if it doesn't exist.
 #[tauri::command]
 pub fn local_mtime(path: String) -> Option<f64> {
@@ -1767,48 +2005,11 @@ pub async fn local_delete_permanent(path: String) -> Result<(), String> {
 }
 
 #[cfg(test)]
+mod transfer_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn edit_temp_roundtrip_and_guard() {
-        let p = edit_temp_file("notes: v1.txt".into()).unwrap();
-        let path = Path::new(&p);
-        assert!(path.starts_with(edit_root()));
-        assert_eq!(path.file_name().unwrap(), "notes_ v1.txt"); // sanitized like a download
-        std::fs::write(path, b"x").unwrap();
-        assert!(local_mtime(p.clone()).is_some());
-        edit_temp_cleanup(p.clone()).unwrap();
-        assert!(!path.parent().unwrap().exists());
-        assert!(local_mtime(p.clone()).is_none());
-        edit_temp_cleanup(p).unwrap(); // already gone: fine
-
-        // never deletes outside its own temp folders
-        let outside = std::env::temp_dir().join(format!("hiway-guard-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&outside).unwrap();
-        let f = outside.join("a.txt");
-        std::fs::write(&f, b"x").unwrap();
-        assert!(edit_temp_cleanup(f.to_string_lossy().into_owned()).is_err());
-        assert!(edit_temp_cleanup(edit_root().join("a.txt").to_string_lossy().into_owned()).is_err());
-        assert!(edit_temp_file("..".into()).is_err());
-        // Lexical `..` must not pass for "a folder inside edit_root". Checked on the pure helper:
-        // calling edit_temp_cleanup with these would wipe the whole temp folder if it regressed.
-        let id = uuid::Uuid::new_v4().to_string();
-        assert_eq!(edit_dir_of(&edit_root().join(&id).join("a.txt")), Some(edit_root().join(&id).as_path()));
-        for bad in [
-            edit_root().join("..").join("x"),
-            edit_root().join(&id).join("..").join("x"),
-            edit_root().join(&id).join(".."),
-            edit_root().join("not-a-uuid").join("x"),
-            edit_root().join(&id).join("a").join("b"),
-            edit_root().join(&id),
-            std::env::temp_dir().join(&id).join("x"),
-        ] {
-            assert!(edit_dir_of(&bad).is_none(), "{} accepted", bad.display());
-        }
-        assert!(f.exists());
-        std::fs::remove_dir_all(&outside).unwrap();
-    }
 
     #[test]
     fn perm_strings() {

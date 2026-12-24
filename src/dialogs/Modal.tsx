@@ -49,6 +49,8 @@ export function confirmDialog(opts: {
   confirmLabel?: string;
   cancelLabel?: string;
   danger?: boolean;
+  /** see ModalEntry.overLock */
+  overLock?: boolean;
 }): Promise<boolean> {
   return new Promise((resolve) => {
     openModal(
@@ -78,6 +80,7 @@ export function confirmDialog(opts: {
         );
       },
       () => resolve(false),
+      opts.overLock,
     );
   });
 }

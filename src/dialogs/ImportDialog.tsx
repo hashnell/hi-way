@@ -12,6 +12,7 @@ import {
   type ImportInfo,
   type ImportPreview,
   type ImportResult,
+  type NetworkPath,
   type VaultCounts,
   importApply,
   importCancel,
@@ -68,6 +69,8 @@ const SETTING_LABELS: Record<keyof Settings, string> = {
   prefixKey: "Prefix key",
   confirmOnClose: "Confirm before closing / quitting",
   confirmMultilinePaste: "Confirm multi-line paste",
+  autoLockMinutes: "Lock automatically",
+  maxTransfers: "SFTP transfers at once",
   cursorBlink: "Cursor blink",
   sidebarCollapsed: "Sidebar collapsed",
   sidebarWidth: "Sidebar width",
@@ -79,6 +82,7 @@ function showSetting(k: keyof Settings, v: unknown): string {
   if (k === "theme") return getTheme(String(v)).name;
   if (k === "uiZoom") return `${Math.round(Number(v) * 100)}%`;
   if (k === "rightClick") return v === "paste" ? "pastes" : "shows a menu";
+  if (k === "autoLockMinutes") return v ? `after ${v} min` : "never";
   const s = String(v);
   return s.length > 60 ? `${s.slice(0, 57)}…` : s;
 }
@@ -87,6 +91,10 @@ function showSetting(k: keyof Settings, v: unknown): string {
 function riskNote(k: keyof Settings, v: unknown): string | null {
   if (k === "confirmMultilinePaste" && v === false) return "pasted text with line breaks runs at once, without asking";
   if (k === "confirmOnClose" && v === false) return "tabs and the app close without asking, even with connections open";
+  if (k === "autoLockMinutes") {
+    const now = getSettings().autoLockMinutes;
+    if (now && (!v || Number(v) > now)) return "Hi-Way stays unlocked for longer when nobody is using it";
+  }
   if (k === "rightClick" && v === "paste") return "a right-click in a terminal pastes the clipboard, which may run commands";
   return null;
 }
@@ -154,6 +162,31 @@ function ActingList({ acting, replace }: { acting: ActingSession[]; replace: boo
                 </div>
               );
             })}
+          </li>
+        ))}
+      </ul>
+    </div>
+  );
+}
+
+/** Keys and folders on other computers: Windows signs in there by itself when they are used. */
+function NetworkList({ paths, replace }: { paths: NetworkPath[]; replace: boolean }) {
+  const shown = replace ? paths : paths.filter((p) => p.new);
+  if (shown.length === 0) return null;
+  return (
+    <div className="warn-box import-acting">
+      <b>
+        {plural(shown.length, "entry", "entries")} in this file use{shown.length === 1 ? "s" : ""} a path on another computer.
+      </b>{" "}
+      Opening such a path makes Windows sign in to that computer, which can expose your Windows password. Import only if you know
+      these addresses.
+      <ul className="import-list">
+        {shown.map((p, i) => (
+          <li key={i}>
+            <b>{p.name || "(no name)"}</b> <span className="muted">{p.kind === "session" ? "private key of a session" : "local folder of a bookmark"}</span>
+            <div>
+              <code className="import-cmd">{p.path}</code>
+            </div>
           </li>
         ))}
       </ul>
@@ -348,6 +381,7 @@ function ImportDialog({ info, close }: { info: ImportInfo; close: () => void }) 
               )}
             </div>
             <ActingList acting={preview.acting} replace={replace} />
+            <NetworkList paths={preview.networkPaths} replace={replace} />
             <div className="hint">
               {vaultMode === "password"
                 ? "Your master password stays as it is; the imported data is protected by it."

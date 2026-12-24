@@ -3,7 +3,7 @@ import type { FileEntry } from "../api";
 import { Icon } from "../components/Icon";
 import { type DragPayload, beginDrag, useDropTarget } from "../lib/dnd";
 import { cls, formatBytes, formatMtime } from "../lib/util";
-import { type MenuItem, showMenu } from "../state/ui";
+import { type MenuItem, anyModalOpen, showMenu } from "../state/ui";
 import { crumbs, displayName } from "./paths";
 import type { Browser } from "./useBrowser";
 
@@ -41,6 +41,9 @@ export interface FileListProps {
   onProperties?: (sel: FileEntry[]) => void;
   /** show the Owner and Group columns */
   owners?: boolean;
+  /** select this entry, scroll to it and put the keyboard in the list (e.g. after a rename);
+   * `seq` changes with each request */
+  reveal?: { path: string; seq: number } | null;
 }
 
 export function FileList(p: FileListProps) {
@@ -104,6 +107,21 @@ export function FileList(p: FileListProps) {
     setAnchor(hit?.path ?? null);
     if (hit) scrollToRow(hit);
   }, [browser.path]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // a reveal request (after a rename: the entry under its new name, or the old one if the
+  // rename was cancelled or failed)
+  useEffect(() => {
+    const want = p.reveal?.path;
+    if (!want) return;
+    const hit = rows.find((r) => r.path === want);
+    if (hit) {
+      setSelected(new Set([hit.path]));
+      setCursor(hit.path);
+      setAnchor(hit.path);
+      scrollToRow(hit);
+    }
+    if (!anyModalOpen()) listRef.current?.focus({ preventScroll: true });
+  }, [p.reveal?.seq]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const parent = browser.path ? p.parentOf(browser.path) : null;
   // only rows on screen count: while another folder loads (list blanked) a selection from the
@@ -286,9 +304,22 @@ export function FileList(p: FileListProps) {
     }
   };
 
+  // ── path bar: click it (or Ctrl+L), paste a path, Enter ──
+  const editStarted = useRef(0);
   const startEdit = () => {
+    editStarted.current = Date.now();
     setPathInput(browser.path);
     setEditing(true);
+  };
+  const endEdit = () => {
+    setEditing(false);
+    listRef.current?.focus({ preventScroll: true });
+  };
+  const goTyped = () => {
+    endEdit();
+    // Explorer's "Copy as path" puts the path in quotes
+    const to = pathInput.trim().replace(/^"(.*)"$/, "$1").trim();
+    if (to) void browser.navigate(to);
   };
 
   const { dropProps, isOver } = useDropTarget({
@@ -338,7 +369,8 @@ export function FileList(p: FileListProps) {
       }}
       // clicking a non-interactive spot (column headers, status line…) makes this the active side
       onMouseDown={(ev) => {
-        if (!(ev.target as HTMLElement).closest("input, textarea, select, button, [tabindex]")) {
+        // (not the path bar: a click there opens its text field, which takes the focus)
+        if (!(ev.target as HTMLElement).closest("input, textarea, select, button, [tabindex], .fl-path")) {
           requestAnimationFrame(() => listRef.current?.focus({ preventScroll: true }));
         }
       }}
@@ -386,39 +418,66 @@ export function FileList(p: FileListProps) {
           <Icon name={side === "local" ? "upload" : "download"} size={13} /> <span className="fl-transfer__label">{p.transferLabel}</span>
         </button>
       </div>
-      <div className="fl-path">
+      <div
+        className={cls("fl-path", !editing && "fl-path--idle")}
+        onClick={editing ? undefined : startEdit}
+        // the thin edge around the text field: keep typing
+        onMouseDown={(e) => {
+          if (editing && e.target === e.currentTarget) e.preventDefault();
+        }}
+        title={editing ? undefined : "Click (or Ctrl+L) to type or paste a path"}
+      >
         {editing ? (
           <input
             className="input input--sm mono"
             autoFocus
             value={pathInput}
             onChange={(e) => setPathInput(e.target.value)}
-            onBlur={() => setEditing(false)}
+            // all selected, so a paste replaces the path
+            onFocus={(e) => e.target.select()}
+            // the second click of a double-click must not undo that selection
+            onMouseDown={(e) => {
+              if (Date.now() - editStarted.current < 400) e.preventDefault();
+            }}
+            // still the active element: the whole window lost the focus (switching to another
+            // app to copy the path), so keep the field open
+            onBlur={(e) => {
+              if (document.activeElement !== e.target) setEditing(false);
+            }}
             onKeyDown={(e) => {
               if (e.key === "Enter") {
-                setEditing(false);
-                void browser.navigate(pathInput.trim());
-                listRef.current?.focus();
+                goTyped();
               } else if (e.key === "Escape") {
                 e.stopPropagation();
-                setEditing(false);
+                endEdit();
               }
             }}
             spellCheck={false}
           />
         ) : (
-          <div className="crumbs" onDoubleClick={startEdit} title="Double-click (or Ctrl+L) to type a path">
-            {crumbs(browser.path, side === "local").map((c, i) => (
+          <div className="crumbs">
+            {crumbs(browser.path, side === "local").map((c, i, all) => (
               <span key={c.path} className="crumb-wrap">
                 {i > 0 && <span className="crumb-sep">›</span>}
-                <button className="crumb" onClick={() => void browser.navigate(c.path)}>
-                  {c.label}
-                </button>
+                {i < all.length - 1 ? (
+                  <button
+                    className="crumb"
+                    title={`Go to ${displayName(c.path)}`}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      // this button is gone once its folder is the one shown
+                      listRef.current?.focus({ preventScroll: true });
+                      void browser.navigate(c.path);
+                    }}
+                  >
+                    {c.label}
+                  </button>
+                ) : (
+                  // the folder shown: nowhere to go, so a click edits the path like the rest of the bar
+                  <span className="crumb crumb--here">{c.label}</span>
+                )}
               </span>
             ))}
-            <button className="icon-btn crumbs-edit" onClick={startEdit} title="Edit path">
-              <Icon name="edit" size={12} />
-            </button>
           </div>
         )}
       </div>

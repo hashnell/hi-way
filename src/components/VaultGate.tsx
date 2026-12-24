@@ -1,10 +1,11 @@
 // Startup screen shown until the vault is open: first-run setup, master-password unlock,
-// and recovery when the vault cannot be opened.
+// and recovery when the vault cannot be opened. Also the lock screen over a running Hi-Way.
 
 import { type FormEvent, useState } from "react";
-import { vaultCreate, vaultReset, vaultUnlock } from "../api";
+import { sshDisconnect, vaultCreate, vaultReset, vaultUnlock } from "../api";
 import { confirmDialog } from "../dialogs/Modal";
-import { errMsg } from "../lib/util";
+import { cls, errMsg } from "../lib/util";
+import { getApp } from "../state/app";
 import { getVault, useVault } from "../state/vault";
 import { Logo } from "./Icon";
 
@@ -20,8 +21,9 @@ export function newPasswordError(pw: string, confirm: string): string | null {
 export function VaultGate() {
   const st = useVault((s) => s.state);
   const error = useVault((s) => s.error);
+  const opened = useVault((s) => s.opened);
   return (
-    <div className="vault-gate">
+    <div className={cls("vault-gate", opened && "vault-gate--over")}>
       <div className="vault-card">
         <div className="vault-card__brand">
           <Logo size={40} />
@@ -96,19 +98,28 @@ async function startOver(reason: string): Promise<void> {
     message: (
       <>
         {reason} Hi-Way will set the current vault file aside (it is renamed, not deleted) and start over with no saved sessions,
-        bookmarks or snippets.
+        bookmarks or snippets.{getVault().opened && " Everything that is open now is closed: connections, shells and transfers."}
       </>
     ),
     confirmLabel: "Start over",
     danger: true,
+    overLock: true,
   });
-  if (ok) getVault().set(await vaultReset());
+  if (!ok) return;
+  const status = await vaultReset();
+  if (!getVault().opened) return getVault().set(status);
+  // Locked while in use: a new vault must not be a way past the lock to what is open behind it.
+  // The reload drops all of that whatever becomes of the disconnects.
+  const open = Object.values(getApp().connections).filter((c) => !c.local && c.status !== "closed");
+  await Promise.race([Promise.allSettled(open.map((c) => sshDisconnect(c.connId))), new Promise((r) => setTimeout(r, 3000))]);
+  location.reload();
 }
 
 function Unlock() {
   const [pw, setPw] = useState("");
   const [err, setErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const opened = useVault((s) => s.opened);
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
@@ -126,7 +137,8 @@ function Unlock() {
 
   return (
     <form onSubmit={(e) => void submit(e)}>
-      <h2 className="vault-card__title">Unlock Hi-Way</h2>
+      <h2 className="vault-card__title">{opened ? "Hi-Way is locked" : "Unlock Hi-Way"}</h2>
+      {opened && <p className="vault-card__text center">Connections, shells and transfers keep running.</p>}
       <label className="field">
         <span className="field__label">Master password</span>
         <input className="input" type="password" value={pw} onChange={(e) => (setPw(e.target.value), setErr(null))} autoFocus disabled={busy} />

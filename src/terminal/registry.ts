@@ -14,6 +14,7 @@ import { getApp, sessionForConn, tabOfPane, useApp } from "../state/app";
 import { listPanes } from "../state/layout";
 import { getSettings, useSettings } from "../state/settings";
 import { toast } from "../state/ui";
+import { isTerminalReply } from "./replies";
 import { getTheme } from "./themes";
 
 interface Inst {
@@ -105,12 +106,28 @@ async function pasteClipboardText(paneId: string, raw: string) {
   if (!inst) return;
   const text = sanitizePaste(raw);
   if (!text) return;
-  if (getSettings().confirmMultilinePaste && /[\r\n]/.test(text) && !inst.term.modes.bracketedPasteMode) {
-    const ok = await confirmMultilinePaste(text);
+  // each shell decides for itself whether it takes a paste as a whole: with broadcast on, all count
+  const targets = inputTargets(paneId);
+  const running = targets.filter((id) => !insts.get(id)?.term.modes.bracketedPasteMode).length;
+  if (getSettings().confirmMultilinePaste && /[\r\n]/.test(text) && running) {
+    const ok = await confirmMultilinePaste(text, { running, of: targets.length });
     if (!ok || inst.disposed) return;
   }
-  inst.term.paste(text); // brackets it when the shell asked for that; goes through onData → sendInput
+  pasteEach(targets, text);
   inst.term.focus();
+}
+
+/** While set, what xterm sends goes to its own pane only. */
+let ownPaneOnly = false;
+
+/** Pastes into each pane by its own terminal, which brackets the text if that pane's shell asked for it. */
+function pasteEach(paneIds: string[], text: string) {
+  ownPaneOnly = true;
+  try {
+    for (const id of paneIds) insts.get(id)?.term.paste(text); // calls onData before it returns
+  } finally {
+    ownPaneOnly = false;
+  }
 }
 
 function create(paneId: string): Inst {
@@ -147,7 +164,7 @@ function create(paneId: string): Inst {
     wheel: wheelStepper(),
   };
 
-  term.onData((d) => sendInput(paneId, d));
+  term.onData((d) => (ownPaneOnly || isTerminalReply(d) ? writeTo(paneId, d) : sendInput(paneId, d)));
   term.onBinary((d) => sendInput(paneId, d));
   term.onResize(({ cols, rows }) => {
     getApp().setTermSize(paneId, cols, rows);
@@ -357,17 +374,17 @@ function writeTo(paneId: string, data: string) {
   });
 }
 
+/** Terminals that take the input of a pane: itself, or every open one of its tab in broadcast mode. */
+function inputTargets(paneId: string): string[] {
+  const tab = tabOfPane(paneId);
+  const ids = tab?.broadcast ? listPanes(tab.layout) : [paneId];
+  const panes = getApp().panes;
+  return ids.filter((id) => panes[id]?.kind === "terminal" && panes[id].status === "open" && insts.get(id)?.termId);
+}
+
 /** Sends input from a pane, honoring the tab's broadcast mode. */
 export function sendInput(paneId: string, data: string) {
-  const tab = tabOfPane(paneId);
-  if (tab?.broadcast) {
-    const panes = getApp().panes;
-    for (const pid of listPanes(tab.layout)) {
-      if (panes[pid]?.kind === "terminal") writeTo(pid, data);
-    }
-  } else {
-    writeTo(paneId, data);
-  }
+  for (const id of inputTargets(paneId)) writeTo(id, data);
 }
 
 export function focusTerm(paneId: string) {
@@ -400,7 +417,7 @@ export function pasteText(paneId: string, text: string, run = false): boolean {
   const inst = insts.get(paneId);
   if (!inst?.termId || getApp().panes[paneId]?.status !== "open") return false;
   const safe = sanitizePaste(text);
-  if (safe) inst.term.paste(safe);
+  if (safe) pasteEach(inputTargets(paneId), safe);
   // Enter outside the paste brackets, so the shell runs it instead of inserting a newline
   if (run) sendInput(paneId, "\r");
   return true;

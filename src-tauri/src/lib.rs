@@ -1,6 +1,8 @@
+mod edits;
 mod export;
 mod forward;
 mod keys;
+mod known_hosts;
 mod local;
 mod sftp;
 mod ssh;
@@ -49,6 +51,8 @@ pub fn run() {
             if let Some(w) = app.get_webview_window("main") {
                 disable_browser_shortcuts(&w);
             }
+            // plain copies of server files that a crash (or a shutdown) left in the temp folder
+            std::thread::spawn(edits::sweep);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -56,7 +60,9 @@ pub fn run() {
             vault::vault_status,
             vault::vault_create,
             vault::vault_unlock,
+            vault::vault_lock,
             vault::vault_set_password,
+            vault::vault_older_copies,
             vault::vault_reset,
             vault::vault_get_items,
             vault::vault_set_items,
@@ -109,8 +115,11 @@ pub fn run() {
             sftp::local_rename,
             sftp::local_remove,
             sftp::local_delete_permanent,
-            sftp::edit_temp_file,
-            sftp::edit_temp_cleanup,
+            edits::edit_temp_file,
+            edits::edit_temp_synced,
+            edits::edit_temp_cleanup,
+            edits::edit_temp_leftovers,
+            edits::edit_temp_discard,
             sftp::local_mtime,
             sftp::open_in_editor,
             // keys
@@ -124,6 +133,12 @@ pub fn run() {
             forward::forward_stop,
             forward::forward_list,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running Hi-Way");
+        .build(tauri::generate_context!())
+        .expect("error while running Hi-Way")
+        .run(|_, event| {
+            if let tauri::RunEvent::Exit = event {
+                edits::close_all();
+                vault::close();
+            }
+        });
 }

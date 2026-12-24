@@ -307,15 +307,23 @@ fn installable_key_line(public_key: &str) -> Result<String, String> {
     Ok(line)
 }
 
+/// The remote command that adds `key` (from `installable_key_line`) to ~/.ssh/authorized_keys.
+/// A file without a line break at its end gets one first: the key would otherwise continue the
+/// last line, which breaks both keys. No `$(…)` or `!`, which csh does not take.
+fn install_command(key: &str) -> String {
+    let f = "~/.ssh/authorized_keys";
+    format!(
+        "umask 077; mkdir -p ~/.ssh && touch {f} && chmod 700 ~/.ssh && chmod 600 {f} && \
+         (grep -qxF -e '{key}' {f} || \
+         ((tail -c 1 {f} | env LC_ALL=C grep -q . && echo >> {f}); printf '%s\\n' '{key}' >> {f}))"
+    )
+}
+
 /// Append a public key to ~/.ssh/authorized_keys on the server (idempotent, fixes permissions).
 #[tauri::command]
 pub async fn key_install(state: State<'_, AppState>, conn_id: String, public_key: String) -> Result<(), String> {
     let key = installable_key_line(&public_key)?;
-    let cmd = format!(
-        "umask 077; mkdir -p ~/.ssh && touch ~/.ssh/authorized_keys && chmod 700 ~/.ssh && \
-         chmod 600 ~/.ssh/authorized_keys && (grep -qxF -e '{key}' ~/.ssh/authorized_keys || \
-         printf '%s\\n' '{key}' >> ~/.ssh/authorized_keys)"
-    );
+    let cmd = install_command(&key);
 
     let conn = state.conn(&conn_id)?;
     let mut ch = conn.handle.channel_open_session().await.map_err(es)?;
@@ -371,6 +379,41 @@ mod tests {
             assert!(installable_key_line(&format!("{base} {evil}")).is_err(), "{evil:?} accepted");
         }
         assert!(installable_key_line("not a key").is_err());
+    }
+
+    /// Runs the real command in `sh` (comes with Git on Windows; skipped where there is none).
+    #[test]
+    fn installing_a_key_keeps_the_others_working() {
+        let sh = |home: &std::path::Path, cmd: &str| {
+            std::process::Command::new("sh").args(["-c", cmd]).env("HOME", home).output()
+        };
+        if sh(&std::env::temp_dir(), "command -v grep tail env").map_or(true, |o| !o.status.success()) {
+            eprintln!("no sh here: skipped");
+            return;
+        }
+        let line = |c: &str| format!("{} {c}", generate_private("ed25519").unwrap().public_key().to_openssh().unwrap());
+        let (old, new) = (line("old@pc"), line("new key (work)"));
+        for (before, want) in [
+            (None, format!("{new}\n")),
+            (Some(String::new()), format!("{new}\n")),
+            (Some(format!("{old}\n")), format!("{old}\n{new}\n")),
+            (Some(old.clone()), format!("{old}\n{new}\n")),
+            (Some(format!("{old} josé")), format!("{old} josé\n{new}\n")), // ends in a byte that is no character by itself
+            (Some(format!("{new}\n{old}")), format!("{new}\n{old}")), // there already: untouched
+        ] {
+            let home = std::env::temp_dir().join(format!("hiway-keytest-{}", uuid::Uuid::new_v4()));
+            let file = home.join(".ssh").join("authorized_keys");
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            if let Some(b) = &before {
+                std::fs::write(&file, b).unwrap();
+            }
+            for _ in 0..2 {
+                let out = sh(&home, &install_command(&new)).unwrap();
+                assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+                assert_eq!(std::fs::read_to_string(&file).unwrap(), want, "from {before:?}");
+            }
+            std::fs::remove_dir_all(&home).unwrap();
+        }
     }
 
     #[test]

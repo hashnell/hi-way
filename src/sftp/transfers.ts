@@ -1,7 +1,9 @@
 import { create } from "zustand";
-import { type TransferProgress, sftpDownload, sftpUpload, transferCancel } from "../api";
+import { type Downloaded, type TransferProgress, sftpDownload, sftpUpload, transferCancel } from "../api";
 import { errMsg, uuid } from "../lib/util";
+import { MAX_TRANSFERS, getSettings, useSettings } from "../state/settings";
 import { toast } from "../state/ui";
+import { localJoin, nameKey, posixJoin } from "./paths";
 
 export type TransferStatus = "queued" | "running" | "done" | "error" | "cancelled";
 
@@ -13,6 +15,8 @@ export interface Transfer {
   name: string;
   src: string;
   dst: string;
+  /** the user agreed to replace what is at `dst`; without it, finding something there is an error */
+  overwrite: boolean;
   bytes: number;
   total: number;
   currentFile: string;
@@ -23,7 +27,8 @@ export interface Transfer {
   speed: number; // bytes/sec (smoothed)
 }
 
-const MAX_CONCURRENT = 2;
+/** transfers running at once (all panes together); the rest wait in the queue */
+const maxConcurrent = () => Math.max(1, Math.min(MAX_TRANSFERS, Math.floor(getSettings().maxTransfers) || 1));
 const doneHooks = new Map<string, () => void>();
 const failHooks = new Map<string, () => void>();
 const samples = new Map<string, { t: number; b: number; lastFlush: number }>();
@@ -41,7 +46,7 @@ export const useTransfers = create<TransferState>((set) => ({
 const get = () => useTransfers.getState();
 
 export function enqueueTransfer(
-  t: Pick<Transfer, "paneId" | "sftpId" | "dir" | "name" | "src" | "dst">,
+  t: Pick<Transfer, "paneId" | "sftpId" | "dir" | "name" | "src" | "dst" | "overwrite">,
   onDone?: () => void,
   /** called when the transfer fails or is cancelled */
   onFail?: () => void,
@@ -56,17 +61,38 @@ export function enqueueTransfer(
   return id;
 }
 
+/**
+ * Names in `folder` that transfers still queued or running are going to use: a file only gets
+ * its name when it is complete, so a listing does not show them yet.
+ */
+export function namesUnderWay(dir: "up" | "down", sftpId: string, folder: string): string[] {
+  return get()
+    .items.filter((t) => t.dir === dir && (t.status === "queued" || t.status === "running"))
+    .filter((t) => dir === "down" || t.sftpId === sftpId)
+    .flatMap((t) => {
+      const name = t.dst.slice(Math.max(t.dst.lastIndexOf("/"), dir === "down" ? t.dst.lastIndexOf("\\") : -1) + 1);
+      const here = dir === "down" ? localJoin(folder, name) : posixJoin(folder, name);
+      return nameKey(here, dir === "down") === nameKey(t.dst, dir === "down") ? [name] : [];
+    });
+}
+
 function pump() {
   const items = get().items;
+  const max = maxConcurrent();
   let running = items.filter((t) => t.status === "running").length;
   for (const t of items) {
-    if (running >= MAX_CONCURRENT) break;
+    if (running >= max) break;
     if (t.status === "queued") {
       running++;
       run(t);
     }
   }
 }
+
+// more at once: the next ones start right away; fewer: those running are left to finish
+useSettings.subscribe((s, prev) => {
+  if (s.maxTransfers !== prev.maxTransfers) pump();
+});
 
 function onProgress(id: string, p: TransferProgress) {
   const now = performance.now();
@@ -91,8 +117,17 @@ function run(t: Transfer) {
   get().patch(t.id, { status: "running", startedAt: Date.now() });
   samples.set(t.id, { t: performance.now(), b: 0, lastFlush: 0 });
   const cb = (p: TransferProgress) => onProgress(t.id, p);
-  const p = t.dir === "down" ? sftpDownload(t.sftpId, t.src, t.dst, t.id, cb) : sftpUpload(t.sftpId, t.src, t.dst, t.id, cb);
-  p.then(() => {
+  const p: Promise<Downloaded | void> =
+    t.dir === "down"
+      ? sftpDownload(t.sftpId, t.src, t.dst, t.overwrite, t.id, cb)
+      : sftpUpload(t.sftpId, t.src, t.dst, t.overwrite, t.id, cb);
+  p.then((r) => {
+    if (r?.renamed) {
+      toast.info(
+        `${r.renamed} item${r.renamed === 1 ? "" : "s"} in ${t.name} saved under another name`,
+        "They would have replaced another item on this PC, where upper and lower case are the same. Look for “(2)” in the names.",
+      );
+    }
     const cur = get().items.find((x) => x.id === t.id);
     get().patch(t.id, { status: "done", endedAt: Date.now(), bytes: cur?.total || cur?.bytes || 0 });
     doneHooks.get(t.id)?.();

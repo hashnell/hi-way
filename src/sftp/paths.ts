@@ -47,6 +47,41 @@ export function safeLocalName(name: string): string | null {
   return out;
 }
 
+/**
+ * The form in which two names are one file: Windows ignores letter case. (Upper case first, so
+ * that letters with more than one lower-case form meet too.)
+ */
+export function nameKey(name: string, ignoreCase: boolean): string {
+  return ignoreCase ? name.toUpperCase().toLowerCase() : name;
+}
+
+/**
+ * Names for the items of one transfer such that no two are the same file in the destination: a
+ * server can hold both `README` and `readme`, and the later one then becomes `readme (2)`
+ * instead of silently replacing the first. New names also stay clear of those in `avoid`.
+ * Keep in sync with `distinct_names` in src-tauri/src/sftp.rs, which does this inside folders.
+ */
+export function distinctNames(items: { name: string; isDir: boolean }[], ignoreCase: boolean, avoid: string[] = []): string[] {
+  const used = new Set<string>();
+  const taken = items.map(({ name }) => {
+    const key = nameKey(name, ignoreCase);
+    return used.has(key) || !used.add(key);
+  });
+  for (const n of avoid) used.add(nameKey(n, ignoreCase));
+  return items.map(({ name, isDir }, i) => {
+    if (!taken[i]) return name;
+    const dot = isDir ? -1 : name.lastIndexOf(".");
+    const [stem, ext] = dot > 0 ? [name.slice(0, dot), name.slice(dot)] : [name, ""];
+    for (let n = 2; ; n++) {
+      const candidate = `${stem} (${n})${ext}`;
+      const key = nameKey(candidate, ignoreCase);
+      if (used.has(key)) continue;
+      used.add(key);
+      return candidate;
+    }
+  });
+}
+
 export function localJoin(dir: string, name: string): string {
   const sep = localSep(dir);
   return dir.endsWith(sep) || dir.endsWith("/") ? dir + name : dir + sep + name;

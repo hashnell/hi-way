@@ -39,12 +39,14 @@ sha2 = "0.11.1"
 # checksums of remote files (Properties → Checksum) when the server can't compute them
 sha1 = "0.11"
 md5 = "0.8"
+# hashed host names in ~/.ssh/known_hosts
+hmac = "0.13"
 rand = "0.10"
 trash = "5"
 portable-pty = "0.9.0"
 argon2 = "0.6"
 chacha20poly1305 = "0.11"
-zeroize = "1"
+zeroize = { version = "1", features = ["serde"] }
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration

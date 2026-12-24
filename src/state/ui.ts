@@ -20,6 +20,8 @@ export interface ModalEntry {
   render: (close: () => void) => ReactNode;
   /** called when dismissed via Escape / backdrop */
   onDismiss?: () => void;
+  /** belongs to the lock screen: shown while the vault is locked, when all others are hidden */
+  overLock?: boolean;
 }
 
 // ── Context menu ──
@@ -80,8 +82,8 @@ export const toast = {
   dismiss: (id: string) => useUi.getState().dismissToast(id),
 };
 
-export const openModal = (render: (close: () => void) => ReactNode, onDismiss?: () => void) =>
-  useUi.getState().openModal({ render, onDismiss });
+export const openModal = (render: (close: () => void) => ReactNode, onDismiss?: () => void, overLock?: boolean) =>
+  useUi.getState().openModal({ render, onDismiss, overLock });
 
 export const showMenu = (e: { clientX: number; clientY: number; preventDefault?: () => void }, items: MenuItem[]) => {
   e.preventDefault?.();

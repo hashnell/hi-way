@@ -6,6 +6,7 @@ import { copySelection, focusTerm, pasteInto, sendInput } from "../terminal/regi
 import { closePaneAction, closeTabAction, renameTabAction } from "./actions";
 import { getActiveTab, getApp, getFocusedPane } from "./app";
 import { duplicateTab, openSftp } from "./connect";
+import { lockNow } from "./lock";
 import { comboLiteral, getSettings, matchCombo, parseCombo } from "./settings";
 import { anyModalOpen, useUi } from "./ui";
 import { vaultOpen } from "./vault";
@@ -177,7 +178,23 @@ function onKeyDown(e: KeyboardEvent) {
     consume(e);
     return;
   }
-  if (!vaultOpen() && !anyModalOpen()) return; // the unlock screen: no app shortcuts
+  if (!vaultOpen()) {
+    // the unlock screen: no app shortcuts, only Escape for its own questions
+    const ui = useUi.getState();
+    const own = ui.modals.filter((m) => m.overLock).pop();
+    if (own && e.key === "Escape") {
+      consume(e);
+      own.onDismiss?.();
+      ui.closeModal(own.id);
+    }
+    return;
+  }
+  // like the zoom keys, locking works everywhere
+  if (e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey && e.code === "KeyL") {
+    consume(e);
+    void lockNow();
+    return;
+  }
   // a menu (also one opened from a dialog, e.g. a picker) closes before the dialog under it
   if (useUi.getState().menu && e.key === "Escape") {
     consume(e);

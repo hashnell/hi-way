@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { cls } from "../lib/util";
-import { DEFAULT_FONT, comboFromEvent, useSettings } from "../state/settings";
+import { lockNow } from "../state/lock";
+import { DEFAULT_FONT, MAX_AUTO_LOCK, MAX_TRANSFERS, comboFromEvent, useSettings } from "../state/settings";
 import { useVault } from "../state/vault";
 import { ZOOM_LEVELS, setZoom } from "../state/zoom";
 import { openExportDialog } from "./ExportDialog";
@@ -36,6 +37,33 @@ function PrefixCapture({ value, onChange }: { value: string; onChange: (v: strin
         Reset
       </button>
     </div>
+  );
+}
+
+/** A whole number. The field can be empty or out of range while typing; only good values are taken. */
+function NumberField(props: { value: number; min: number; max: number; disabled?: boolean; label?: string; onChange: (n: number) => void }) {
+  const [text, setText] = useState<string | null>(null);
+  return (
+    <input
+      className="input input--number"
+      type="number"
+      min={props.min}
+      max={props.max}
+      step={1}
+      aria-label={props.label}
+      disabled={props.disabled}
+      value={text ?? String(props.value)}
+      onChange={(e) => {
+        setText(e.target.value);
+        const n = Number(e.target.value);
+        if (e.target.value !== "" && Number.isInteger(n) && n >= props.min && n <= props.max) props.onChange(n);
+      }}
+      onBlur={() => {
+        if (text !== null && text !== "" && Number.isFinite(Number(text)))
+          props.onChange(Math.max(props.min, Math.min(props.max, Math.round(Number(text)))));
+        setText(null);
+      }}
+    />
   );
 }
 
@@ -138,6 +166,17 @@ function SettingsBody({ close }: { close: () => void }) {
           <input className="input" type="number" min={180} max={480} value={st.sidebarWidth} onChange={(e) => st.set({ sidebarWidth: Math.max(180, Math.min(480, Number(e.target.value) || 250)) })} />
         </label>
 
+        <h4 className="field--wide">File transfer (SFTP)</h4>
+        <label className="field field--wide">
+          <span className="field__label">Transfers at once</span>
+          <span className="setting-line">
+            <NumberField value={st.maxTransfers} min={1} max={MAX_TRANSFERS} onChange={(n) => st.set({ maxTransfers: n })} />
+            <span className="hint">
+              Files and folders uploaded or downloaded at the same time, 1–{MAX_TRANSFERS}; the rest wait. A folder counts as one.
+            </span>
+          </span>
+        </label>
+
         <h4 className="field--wide">Security</h4>
         <div className="field field--wide">
           <span className="field__label">Saved data (sessions, passwords, bookmarks, snippets, history)</span>
@@ -164,6 +203,27 @@ function SettingsBody({ close }: { close: () => void }) {
               )}
             </span>
           </div>
+        </div>
+        <div className="field field--wide">
+          <span className="field__label">Lock automatically after (minutes)</span>
+          <span className="setting-line">
+            <NumberField
+              label="Lock automatically after (minutes)"
+              value={st.autoLockMinutes}
+              min={0}
+              max={MAX_AUTO_LOCK}
+              disabled={vaultMode !== "password"}
+              onChange={(n) => st.set({ autoLockMinutes: n })}
+            />
+            <span className="hint">
+              {vaultMode === "password"
+                ? "Without a key press or mouse movement in Hi-Way. 0 = never. Connections and transfers keep running."
+                : "Needs a master password: without one the vault opens by itself."}
+            </span>
+            <button type="button" className="btn btn--sm" disabled={vaultMode !== "password"} title="Ctrl+Shift+L" onClick={() => void lockNow()}>
+              Lock now
+            </button>
+          </span>
         </div>
 
         <h4 className="field--wide">Backup</h4>

@@ -8,12 +8,14 @@ import { TabBar } from "./components/TabBar";
 import { TabView } from "./components/TabView";
 import { Toolbar } from "./components/Toolbar";
 import { VaultGate } from "./components/VaultGate";
+import { checkEditLeftovers } from "./dialogs/EditLeftovers";
 import { showKeyHelp } from "./dialogs/KeyHelp";
 import { openKeyManager } from "./dialogs/KeyManager";
 import { openSessionEditor } from "./dialogs/SessionEditor";
 import { useApp } from "./state/app";
 import { wireConnectionEvents } from "./state/connect";
 import { installKeybindings } from "./state/keybindings";
+import { wireAutoLock } from "./state/lock";
 import { loadStore } from "./state/sessions";
 import { useSettings } from "./state/settings";
 import { forgetLegacyStorage, hydrateVaultLists, refreshVault, useVault } from "./state/vault";
@@ -31,8 +33,10 @@ export default function App() {
   const tabs = useApp((s) => s.tabs);
   const activeTabId = useApp((s) => s.activeTabId);
   const unlocked = useVault((s) => s.state === "unlocked");
+  const opened = useVault((s) => s.opened);
 
   useEffect(() => {
+    wireAutoLock(); // first: it holds back the key press that comes too late
     wireTerminalRegistry();
     wireLocalShells();
     wireConnectionEvents();
@@ -48,13 +52,14 @@ export default function App() {
     if (!unlocked) return;
     void loadStore();
     void hydrateVaultLists();
+    void checkEditLeftovers();
   }, [unlocked]);
 
   useEffect(() => {
     document.documentElement.dataset.ui = uiMode;
   }, [uiMode]);
 
-  if (!unlocked)
+  if (!opened)
     return (
       <div className="app">
         <VaultGate />
@@ -63,31 +68,36 @@ export default function App() {
       </div>
     );
 
+  // Locked again: the lock screen covers the workspace, which stays as it is. Taking it down
+  // would close every SFTP pane, and cancel its transfers. `inert`: no mouse, no keyboard.
   return (
     <div className="app">
-      <Toolbar />
-      <div className="main">
-        {!collapsed && (
-          <>
-            <Sidebar />
-            <SidebarResizer />
-          </>
-        )}
-        <div className="workspace">
-          {tabs.length > 0 && <TabBar />}
-          <div className="tabs-area">
-            {tabs.map((t) => (
-              <TabView key={t.id} tab={t} active={t.id === activeTabId} />
-            ))}
-            {!tabs.length && <Welcome />}
+      <div className="app__work" inert={!unlocked}>
+        <Toolbar />
+        <div className="main">
+          {!collapsed && (
+            <>
+              <Sidebar />
+              <SidebarResizer />
+            </>
+          )}
+          <div className="workspace">
+            {tabs.length > 0 && <TabBar />}
+            <div className="tabs-area">
+              {tabs.map((t) => (
+                <TabView key={t.id} tab={t} active={t.id === activeTabId} />
+              ))}
+              {!tabs.length && <Welcome />}
+            </div>
           </div>
         </div>
+        <StatusBar />
+        <ContextMenu />
+        <DragGhost />
       </div>
-      <StatusBar />
+      {!unlocked && <VaultGate />}
       <ModalHost />
-      <ContextMenu />
-      <Toasts />
-      <DragGhost />
+      {unlocked && <Toasts />}
     </div>
   );
 }

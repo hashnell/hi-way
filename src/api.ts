@@ -133,9 +133,13 @@ export const vaultStatus = () => invoke<VaultStatus>("vault_status");
 /** Creates an empty vault; no password = Windows account only. */
 export const vaultCreate = (password: string | null) => invoke<VaultStatus>("vault_create", { password });
 export const vaultUnlock = (password: string) => invoke<VaultStatus>("vault_unlock", { password });
+/** Closes the vault and wipes what was decrypted from memory; rejects without a master password. */
+export const vaultLock = () => invoke<VaultStatus>("vault_lock");
 /** Sets / changes (`next` = string) or removes (`next` = null) the master password. */
 export const vaultSetPassword = (current: string | null, next: string | null) =>
   invoke<VaultStatus>("vault_set_password", { current, new: next });
+/** File names of vault copies put aside earlier; they still open the way they did when they were made. */
+export const vaultOlderCopies = () => invoke<string[]>("vault_older_copies");
 /** Moves an unopenable vault aside and starts a new, empty one. */
 export const vaultReset = () => invoke<VaultStatus>("vault_reset");
 export const vaultGetItems = (kind: VaultItemKind) => invoke<unknown[]>("vault_get_items", { kind });
@@ -192,6 +196,16 @@ export interface ActingSession {
   autoForwards: ForwardSpec[];
 }
 
+/** A path in a backup that leads to another computer (using it signs in there with the Windows account). */
+export interface NetworkPath {
+  /** a session's private key file / a bookmark's local folder */
+  kind: "session" | "bookmark";
+  name: string;
+  path: string;
+  /** a merge adds it (false: an entry with its id is here already and is kept) */
+  new: boolean;
+}
+
 /** What importing an unlocked backup would do. */
 export interface ImportPreview {
   mergeAdds: VaultCounts;
@@ -200,6 +214,7 @@ export interface ImportPreview {
   replaceHolds: VaultCounts;
   replaceRemoves: VaultCounts;
   acting: ActingSession[];
+  networkPaths: NetworkPath[];
 }
 
 /** What a vault import added (merge) or now holds (replace). */
@@ -386,32 +401,40 @@ export interface Checksum {
 export const sftpChecksum = (sftpId: string, path: string, algorithm: ChecksumAlgorithm, opId: string) =>
   invoke<Checksum>("sftp_checksum", { sftpId, path, algorithm, opId });
 
+export interface Downloaded {
+  /** items inside a folder saved under another name, because two of them had the same one on this PC */
+  renamed: number;
+}
+
 /**
  * Resolves when the transfer finishes (files or whole directories). Rejects with "CANCELLED" if cancelled.
  * Transfers keep the source's modification and access times (files and folders).
+ * `overwrite`: the user agreed to replace what is at the destination; without it that is an error.
  */
 export const sftpDownload = (
   sftpId: string,
   remotePath: string,
   localPath: string,
+  overwrite: boolean,
   transferId: string,
   onProgress: (p: TransferProgress) => void,
 ) => {
   const ch = new Channel<TransferProgress>();
   ch.onmessage = onProgress;
-  return invoke<void>("sftp_download", { sftpId, remotePath, localPath, transferId, onProgress: ch });
+  return invoke<Downloaded>("sftp_download", { sftpId, remotePath, localPath, overwrite, transferId, onProgress: ch });
 };
 
 export const sftpUpload = (
   sftpId: string,
   localPath: string,
   remotePath: string,
+  overwrite: boolean,
   transferId: string,
   onProgress: (p: TransferProgress) => void,
 ) => {
   const ch = new Channel<TransferProgress>();
   ch.onmessage = onProgress;
-  return invoke<void>("sftp_upload", { sftpId, localPath, remotePath, transferId, onProgress: ch });
+  return invoke<void>("sftp_upload", { sftpId, localPath, remotePath, overwrite, transferId, onProgress: ch });
 };
 
 export const transferCancel = (transferId: string) => invoke<void>("transfer_cancel", { transferId });
@@ -428,8 +451,21 @@ export const localRename = (from: string, to: string) => invoke<void>("local_ren
 export const localRemove = (paths: string[]) => invoke<void>("local_remove", { paths });
 /** A fresh private temp path for editing a remote file called `name`. */
 export const editTempFile = (name: string) => invoke<string>("edit_temp_file", { name });
-/** Deletes the temp folder of a path from editTempFile. */
-export const editTempCleanup = (path: string) => invoke<void>("edit_temp_cleanup", { path });
+/** Notes that the server has the copy as it was saved at `mtime` (from localMtime). */
+export const editTempSynced = (path: string, mtime: number) => invoke<void>("edit_temp_synced", { path, mtime });
+/** A temp copy that was kept because its last changes may not be on the server. */
+export interface EditLeftover {
+  path: string;
+  name: string;
+  /** last saved (ms) */
+  modified: number | null;
+}
+/** Ends an edit: deletes the temp folder of a path from editTempFile. Resolves to what had to be kept. */
+export const editTempCleanup = (path: string) => invoke<EditLeftover[]>("edit_temp_cleanup", { path });
+/** Removes the temp copies earlier runs left behind. Resolves to those that had to be kept. */
+export const editTempLeftovers = () => invoke<EditLeftover[]>("edit_temp_leftovers");
+/** Deletes one kept copy for good. */
+export const editTempDiscard = (path: string) => invoke<void>("edit_temp_discard", { path });
 /** Last-modified time (ms) of a local file, or null if it is gone. */
 export const localMtime = (path: string) => invoke<number | null>("local_mtime", { path });
 /** Opens a local file in Notepad (Windows) / the default text editor. */

@@ -24,6 +24,11 @@
   --sel: rgba(245, 184, 46, 0.16);
   --sel-strong: rgba(245, 184, 46, 0.28);
   --hover: rgba(255, 255, 255, 0.05);
+  /* the SFTP path bar: lighter than all around it */
+  --path-bg: #364156;
+  --path-text: #eef1f6;
+  --path-sep: #a3adbe;
+  --path-line: #5a6880;
   --shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
   --logo-bg: #232a35;
   --logo-road: #3a4352;
@@ -52,6 +57,10 @@
   --sel: rgba(201, 138, 0, 0.13);
   --sel-strong: rgba(201, 138, 0, 0.24);
   --hover: rgba(0, 0, 0, 0.045);
+  --path-bg: transparent;
+  --path-text: var(--text-2);
+  --path-sep: var(--muted);
+  --path-line: var(--border-strong);
   --shadow: 0 10px 30px rgba(20, 30, 50, 0.18);
   --logo-bg: #2a313d;
   --logo-road: #4a5466;
@@ -387,7 +396,8 @@ textarea.input {
 
 /* ───── app shell ───── */
 
-.app {
+.app,
+.app__work {
   display: flex;
   flex-direction: column;
   height: 100%;
@@ -1099,6 +1109,7 @@ textarea.input {
   height: 28px;
   padding: 2px 6px;
   border-bottom: 1px solid var(--border);
+  background: var(--path-bg);
   flex: none;
 }
 .crumbs {
@@ -1107,6 +1118,21 @@ textarea.input {
   height: 100%;
   overflow: hidden;
   white-space: nowrap;
+  border-radius: 4px;
+  user-select: none;
+}
+/* the whole bar opens the text field, its edges too */
+.fl-path--idle {
+  cursor: text;
+}
+/* always some empty bar to click, however long the path */
+.crumbs::after {
+  content: "";
+  flex: none;
+  width: 20px;
+}
+.fl-path--idle:hover .crumbs {
+  box-shadow: inset 0 0 0 1px var(--path-line);
 }
 .crumb-wrap {
   display: inline-flex;
@@ -1119,20 +1145,25 @@ textarea.input {
   padding: 1px 4px;
   border-radius: 4px;
   font: 12px var(--font-mono);
-  color: var(--text-2);
+  color: var(--path-text);
   cursor: pointer;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .crumb:hover {
   background: var(--hover);
   color: var(--text);
 }
-.crumb-sep {
-  color: var(--muted);
-  margin: 0 1px;
+.crumb--here,
+.crumb--here:hover {
+  background: transparent;
+  color: var(--path-text);
+  cursor: inherit;
 }
-.crumbs-edit {
-  margin-left: auto;
-  opacity: 0.5;
+.crumb-sep {
+  color: var(--path-sep);
+  margin: 0 1px;
 }
 .fl-head,
 .fl-row {
@@ -2219,6 +2250,15 @@ textarea.input {
   background: var(--bg);
   overflow-y: auto;
 }
+/* the lock screen: above everything in the workspace, below its own questions (.modal-backdrop) */
+.app__work[inert] {
+  isolation: isolate;
+}
+.vault-gate--over {
+  position: fixed;
+  inset: 0;
+  z-index: 90;
+}
 .vault-card {
   width: 400px;
   max-width: 100%;
@@ -2264,6 +2304,45 @@ textarea.input {
   flex-wrap: wrap;
   color: var(--text-2);
   font-size: 12.5px;
+}
+.setting-line {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.setting-line .hint {
+  flex: 1;
+  margin: 0;
+}
+.setting-line .btn {
+  flex: none;
+}
+.input--number {
+  flex: none;
+  width: 80px;
+}
+.leftovers {
+  max-height: 50vh;
+  margin: 10px 0 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+.leftovers li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 0;
+  border-top: 1px solid var(--border);
+}
+.leftovers__file {
+  flex: 1;
+  min-width: 0;
+}
+.leftovers__path {
+  color: var(--text-2);
+  font-size: 11px;
+  overflow-wrap: anywhere;
 }
 .vault-setting__actions {
   display: flex;

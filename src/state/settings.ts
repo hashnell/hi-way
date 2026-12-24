@@ -14,6 +14,10 @@ export interface Settings {
   confirmOnClose: boolean;
   /** ask before pasting text with line breaks into a shell that would run each line at once */
   confirmMultilinePaste: boolean;
+  /** lock after this many minutes without use (0 = never); works with a master password only */
+  autoLockMinutes: number;
+  /** SFTP: files / folders copied at once, all panes together */
+  maxTransfers: number;
   cursorBlink: boolean;
   sidebarCollapsed: boolean;
   sidebarWidth: number;
@@ -35,6 +39,8 @@ export const DEFAULT_SETTINGS: Settings = {
   prefixKey: "Ctrl+B",
   confirmOnClose: true,
   confirmMultilinePaste: true,
+  autoLockMinutes: 0,
+  maxTransfers: 5,
   cursorBlink: true,
   sidebarCollapsed: false,
   sidebarWidth: 250,
@@ -70,12 +76,18 @@ export function settingsData(s: SettingsStore = useSettings.getState()): Setting
   return data;
 }
 
+export const MAX_AUTO_LOCK = 1440; // a day
+export const MAX_TRANSFERS = 20;
+
 const LIMITS: Partial<Record<keyof Settings, [number, number]>> = {
+  autoLockMinutes: [0, MAX_AUTO_LOCK],
+  maxTransfers: [1, MAX_TRANSFERS],
   fontSize: [8, 32],
   scrollback: [0, 200000],
   sidebarWidth: [180, 480],
   uiZoom: [0.5, 2],
 };
+const WHOLE: readonly (keyof Settings)[] = ["autoLockMinutes", "maxTransfers"];
 const CHOICES: Partial<Record<keyof Settings, readonly string[]>> = {
   uiMode: ["dark", "light"],
   rightClick: ["menu", "paste"],
@@ -106,6 +118,7 @@ export function importableSettings(raw: Record<string, unknown>): Partial<Settin
     if (typeof v === "number") {
       const lim = LIMITS[key];
       if (!Number.isFinite(v) || (lim && (v < lim[0] || v > lim[1]))) continue;
+      if (WHOLE.includes(key) && !Number.isInteger(v)) continue;
     }
     if (typeof v === "string" && CHOICES[key] && !CHOICES[key]!.includes(v)) continue;
     if (key === "theme" && !THEMES.some((t) => t.key === v)) continue;

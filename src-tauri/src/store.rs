@@ -5,6 +5,7 @@
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 use crate::forward::ForwardSpec;
 use crate::vault;
@@ -60,6 +61,9 @@ pub struct Store {
     pub sessions: Vec<SessionProfile>,
 }
 
+/// A saved password or key passphrase: wiped from memory when it is dropped.
+pub type Secret = Zeroizing<String>;
+
 /// A saved session as kept inside the (encrypted) vault: profile + secrets.
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(rename_all = "camelCase")]
@@ -67,9 +71,9 @@ pub struct StoredSession {
     #[serde(flatten)]
     profile: SessionProfile,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    password: Option<String>,
+    password: Option<Secret>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    passphrase: Option<String>,
+    passphrase: Option<Secret>,
 }
 
 impl StoredSession {
@@ -111,7 +115,7 @@ fn public_view(s: &StoredSession) -> SessionProfile {
 }
 
 /// Loads a saved session with its secrets (password, passphrase). Backend-only.
-pub fn load_with_secrets(id: &str) -> Result<(SessionProfile, Option<String>, Option<String>), String> {
+pub fn load_with_secrets(id: &str) -> Result<(SessionProfile, Option<Secret>, Option<Secret>), String> {
     vault::read(|d| {
         let s = d
             .sessions
@@ -134,8 +138,8 @@ pub async fn store_load() -> Result<Store, String> {
 #[tauri::command]
 pub async fn store_upsert_session(
     mut session: SessionProfile,
-    password: Option<String>,
-    passphrase: Option<String>,
+    password: Option<Secret>,
+    passphrase: Option<Secret>,
 ) -> Result<SessionProfile, String> {
     if session.id.trim().is_empty() {
         session.id = uuid::Uuid::new_v4().to_string();
@@ -157,15 +161,11 @@ pub async fn store_upsert_session(
         }
 
         if session.save_password {
-            match password.as_deref() {
-                None => {}
-                Some("") => pw = None,
-                Some(p) => pw = Some(p.to_string()),
+            if let Some(p) = password {
+                pw = Some(p).filter(|p| !p.is_empty());
             }
-            match passphrase.as_deref() {
-                None => {}
-                Some("") => pp = None,
-                Some(p) => pp = Some(p.to_string()),
+            if let Some(p) = passphrase {
+                pp = Some(p).filter(|p| !p.is_empty());
             }
         } else {
             pw = None;

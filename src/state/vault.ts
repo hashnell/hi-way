@@ -11,6 +11,8 @@ interface VaultState {
   state: "loading" | "error" | VaultStatus["state"];
   mode: VaultMode | null;
   error: string | null;
+  /** it has been open in this run: there may be a workspace behind the lock screen */
+  opened: boolean;
   set: (s: VaultStatus) => void;
 }
 
@@ -18,7 +20,8 @@ export const useVault = create<VaultState>((set) => ({
   state: "loading",
   mode: null,
   error: null,
-  set: (s) => set({ state: s.state, mode: s.mode, error: null }),
+  opened: false,
+  set: (s) => set((prev) => ({ state: s.state, mode: s.mode, error: null, opened: prev.opened || s.state === "unlocked" })),
 }));
 
 export const getVault = () => useVault.getState();
@@ -70,13 +73,12 @@ export async function hydrateVaultLists() {
 // Writes go out one at a time per list, newest value wins: a burst of edits (reordering…)
 // can never land on disk out of order.
 const pending = new Map<VaultItemKind, unknown[]>();
-const writing = new Set<VaultItemKind>();
+const writing = new Map<VaultItemKind, Promise<void>>();
 
 function save(kind: VaultItemKind, items: unknown[]) {
   pending.set(kind, items);
   if (writing.has(kind)) return;
-  writing.add(kind);
-  void (async () => {
+  const write = async () => {
     while (pending.has(kind)) {
       const next = pending.get(kind)!;
       pending.delete(kind);
@@ -87,7 +89,19 @@ function save(kind: VaultItemKind, items: unknown[]) {
       }
     }
     writing.delete(kind);
-  })();
+  };
+  writing.set(kind, write());
+}
+
+/** Resolves once every change to the lists has been written. */
+export async function flushVaultLists() {
+  while (writing.size) await Promise.all(writing.values());
+}
+
+/** Empties the lists here, without a change to the vault (it has just been locked). */
+export function forgetVaultLists() {
+  hydrated.clear();
+  for (const apply of loaders.values()) apply([]);
 }
 
 /** Old builds kept these lists in plain localStorage; drop whatever is left of them. */

@@ -242,13 +242,14 @@ function parentOf(p: string, sep: string) {
   const parent = i <= 0 ? sep : p.slice(0, i);
   return sep === "\\" && /^[A-Za-z]:$/.test(parent) ? parent + "\\" : parent;
 }
-function addEntry(fs: FsTree, path: string, sep: string, isDir: boolean, size: number) {
+function addEntry(fs: FsTree, path: string, sep: string, isDir: boolean, size: number, mtime?: number | null) {
   const dir = norm(parentOf(path, sep), sep);
   const name = path.slice(path.lastIndexOf(sep) + 1);
   const items = fs.get(dir);
   if (!items) throw `No such directory: ${dir}`;
   const idx = items.findIndex((x) => x.name === name);
   const e = fe(dir, name, isDir, size, sep, sep === "/" ? undefined : "");
+  if (mtime != null) e.mtime = mtime; // transfers keep it
   if (sep === "/") setOwner(e, 1000, 1000);
   if (idx >= 0) items[idx] = e;
   else items.push(e);
@@ -344,12 +345,18 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
       if (a.password !== vault.password) throw "Wrong master password";
       vault.open = true;
       return vaultStat();
+    case "vault_lock":
+      if (!vault.password) throw "There is no master password";
+      vault.open = false;
+      return vaultStat();
     case "vault_set_password":
       needOpen();
       await sleep(300);
       if (vault.password && a.current !== vault.password) throw "The current master password is wrong";
       vault.password = (a.new as string | null) ?? null;
       return vaultStat();
+    case "vault_older_copies":
+      return ["vault-before-import-1766400000.dat"];
     case "vault_reset":
       Object.assign(vault, { exists: false, open: false, password: null, items: {} });
       return vaultStat();
@@ -406,6 +413,7 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
             autoForwards: [{ id: "fw-imp", kind: "dynamic", bindHost: "0.0.0.0", bindPort: 1080, autoStart: true }],
           },
         ],
+        networkPaths: [{ kind: "session", name: "imported-box", path: "\\\\203.0.113.7\\keys\\id_ed25519", new: true }],
       };
     }
     case "import_apply":
@@ -517,13 +525,30 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
       }, 30);
       return termId;
     }
-    case "edit_temp_file":
-      return `C:\\Users\\you\\AppData\\Local\\Temp\\hi-way-edit\\${crypto.randomUUID()}\\${a.name as string}`;
+    case "edit_temp_file": {
+      const dir = `C:\\Users\\you\\AppData\\Local\\Temp\\hi-way-edit\\${crypto.randomUUID()}`;
+      localFs.set(dir, []);
+      return `${dir}\\${a.name as string}`;
+    }
     case "edit_temp_cleanup":
+      return [];
+    // dev: open the page with ?leftovers to see the question about them
+    case "edit_temp_leftovers":
+      return new URLSearchParams(location.search).has("leftovers")
+        ? ["nginx.conf", "docker-compose.yml"].map((name) => ({
+            path: `C:\\Users\\you\\AppData\\Local\\Temp\\hi-way-edit\\${crypto.randomUUID()}\\${name}`,
+            name,
+            modified: Date.now() - 3_600_000,
+          }))
+        : [];
+    case "edit_temp_synced":
+    case "edit_temp_discard":
     case "open_in_editor":
       return null;
-    case "local_mtime":
-      return 1;
+    case "local_mtime": {
+      const t = findEntry(localFs, a.path as string, "\\")?.mtime;
+      return t == null ? null : t * 1000;
+    }
     case "local_shells":
       return [
         { id: "pwsh", name: "PowerShell 7", path: "C:\\Program Files\\PowerShell\\7\\pwsh.exe" },
@@ -688,16 +713,19 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
     case "sftp_download": {
       const src = findEntry(remoteFs, a.remotePath as string, "/");
       if (!src) throw "No such remote file";
-      return simulateTransfer(a.transferId as string, src.size, src.name, a.onProgress as Chan<TransferProgress>, () =>
-        addEntry(localFs, a.localPath as string, "\\", src.isDir, src.size),
+      if (!a.overwrite && findEntry(localFs, a.localPath as string, "\\")) throw `${a.localPath} already exists`;
+      await simulateTransfer(a.transferId as string, src.size, src.name, a.onProgress as Chan<TransferProgress>, () =>
+        addEntry(localFs, a.localPath as string, "\\", src.isDir, src.size, src.mtime),
       );
+      return { renamed: 0 };
     }
     case "sftp_upload": {
       const src = findEntry(localFs, a.localPath as string, "\\");
       const size = src?.size ?? 1_500_000;
       const name = (a.localPath as string).split(/[\\/]/).pop() ?? "file";
+      if (!a.overwrite && findEntry(remoteFs, a.remotePath as string, "/")) throw `${a.remotePath} already exists on the server`;
       return simulateTransfer(a.transferId as string, size, name, a.onProgress as Chan<TransferProgress>, () =>
-        addEntry(remoteFs, a.remotePath as string, "/", src?.isDir ?? false, size),
+        addEntry(remoteFs, a.remotePath as string, "/", src?.isDir ?? false, size, src?.mtime),
       );
     }
     case "transfer_cancel":

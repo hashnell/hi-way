@@ -1,7 +1,7 @@
 // Set / change / remove the master password (opened from Settings).
 
 import { type FormEvent, useState } from "react";
-import { vaultSetPassword } from "../api";
+import { vaultOlderCopies, vaultSetPassword } from "../api";
 import { MIN_PASSWORD, newPasswordError } from "../components/VaultGate";
 import { errMsg } from "../lib/util";
 import { getVault } from "../state/vault";
@@ -15,6 +15,16 @@ const TITLES: Record<Action, string> = {
   change: "Change the master password",
   remove: "Remove the master password",
 };
+
+/** Copies made before the password was set hold older saved passwords, and open without the new one. */
+async function warnOfOlderCopies() {
+  const names = await vaultOlderCopies().catch(() => []);
+  if (!names.length) return;
+  toast.warn(
+    names.length === 1 ? "An older copy of the vault is not protected by this password" : "Older copies of the vault are not protected by this password",
+    `${names.slice(0, 3).join(", ")}${names.length > 3 ? ` and ${names.length - 3} more` : ""} in %APPDATA%\\Hi-Way. Delete ${names.length === 1 ? "it" : "them"} if you no longer need ${names.length === 1 ? "it" : "them"}.`,
+  );
+}
 
 function PasswordDialog({ action, close }: { action: Action; close: () => void }) {
   const [current, setCurrent] = useState("");
@@ -41,6 +51,7 @@ function PasswordDialog({ action, close }: { action: Action; close: () => void }
         action === "remove" ? "The vault now opens with your Windows account alone." : "It will be asked for the next time Hi-Way starts.",
       );
       close();
+      if (needsNew) void warnOfOlderCopies();
     } catch (e) {
       setErr(errMsg(e));
       setBusy(false);

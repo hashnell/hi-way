@@ -15,6 +15,7 @@ import { getActiveTab, getApp, getFocusedPane, useApp } from "../state/app";
 import { listPanes } from "../state/layout";
 import { bookmarkMenuItems, bookmarkTarget, openBookmarkManager } from "../dialogs/BookmarkDialogs";
 import { connectAndOpen, openSftp } from "../state/connect";
+import { lockNow } from "../state/lock";
 import { useSettings } from "../state/settings";
 import { getLocalShells, openLocalShell } from "../state/local";
 import { setQuickHistory, useQuickHistory } from "../state/history";
@@ -69,6 +70,7 @@ export function Toolbar() {
       { label: "Snippets…", shortcut: "Ctrl+Shift+S", onClick: () => openSnippetManager() },
       { label: "SFTP bookmarks…", onClick: () => openBookmarkManager(bookmarkTarget(activeSftpPaneId())) },
       { separator: true },
+      { label: "Lock now", shortcut: "Ctrl+Shift+L", onClick: () => void lockNow() },
       { label: "Settings…", onClick: () => openSettings() },
       { label: "Export settings / data…", onClick: () => openExportDialog() },
       { label: "Import settings / data…", onClick: () => void openImportDialog() },

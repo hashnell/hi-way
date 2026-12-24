@@ -3,6 +3,7 @@ import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import {
   editTempCleanup,
   editTempFile,
+  editTempSynced,
   localMtime,
   openInEditor,
   type FileEntry,
@@ -20,8 +21,10 @@ import {
   sftpOpen,
   sftpRemove,
   sftpRename,
+  sftpStat,
 } from "../api";
 import { type BookmarkContext, bookmarkMenuItems, openBookmarkManager, registerBookmarkTarget } from "../dialogs/BookmarkDialogs";
+import { showEditLeftovers } from "../dialogs/EditLeftovers";
 import { confirmDialog, promptDialog } from "../dialogs/Modal";
 import { Icon } from "../components/Icon";
 import { cls, copyText, errMsg, formatBytes, isTauri } from "../lib/util";
@@ -29,10 +32,23 @@ import { useApp } from "../state/app";
 import type { Bookmark } from "../state/bookmarks";
 import { type MenuItem, anyModalOpen, showMenu, toast } from "../state/ui";
 import { FileList, type FilesDragData } from "./FileList";
-import { applySteps, baseName, crumbs, localJoin, localParent, pathSteps, posixJoin, posixParent, safeLocalName } from "./paths";
+import {
+  applySteps,
+  baseName,
+  crumbs,
+  distinctNames,
+  localJoin,
+  localParent,
+  localSep,
+  nameKey,
+  pathSteps,
+  posixJoin,
+  posixParent,
+  safeLocalName,
+} from "./paths";
 import { openRemoteProperties } from "./PropertiesDialog";
 import { TransferPanel } from "./TransferPanel";
-import { cancelAllForPane, enqueueTransfer } from "./transfers";
+import { cancelAllForPane, enqueueTransfer, namesUnderWay } from "./transfers";
 import { useBrowser } from "./useBrowser";
 
 export function SftpPane({
@@ -173,9 +189,31 @@ export function SftpPane({
 
   // ── transfers ──
 
-  async function confirmOverwrite(names: string[], existing: FileEntry[], destLabel: string) {
-    const clash = names.filter((n) => existing.some((e) => e.name === n));
-    if (!clash.length) return true;
+  /**
+   * The name each item gets in the destination folder. No two are the same file there, and
+   * replacing something that is there already is asked for first. Null = the user said no.
+   */
+  async function planNames(side: "local" | "remote", sid: string, dir: string, items: { name: string; isDir: boolean }[]) {
+    const ignoreCase = side === "local" && localSep(dir) === "\\";
+    // Listed afresh: this may not be the folder shown, and what is shown may be out of date.
+    // If that fails, nothing gets lost: the backend replaces only what was agreed to here.
+    const listed = await (side === "local" ? localList(dir) : sftpList(sid, dir)).catch(() => []);
+    const existing = [...listed.map((e) => e.name), ...namesUnderWay(side === "local" ? "down" : "up", sid, dir)];
+    const there = new Set(existing.map((n) => nameKey(n, ignoreCase)));
+    const plan = distinctNames(items, ignoreCase, existing).map((name) => ({ name, overwrite: there.has(nameKey(name, ignoreCase)) }));
+    const clash = plan.filter((p) => p.overwrite).map((p) => p.name);
+    if (clash.length && !(await confirmOverwrite(clash, side === "local" ? "the local folder" : "the remote folder"))) return null;
+    const renamed = plan.filter((p, i) => p.name !== items[i].name).map((p) => p.name);
+    if (renamed.length) {
+      toast.info(
+        `Saving ${renamed.length === 1 ? "an item" : `${renamed.length} items`} under another name`,
+        `Items with the same name would replace each other${ignoreCase ? " (on this PC, upper and lower case are the same)" : ""}: ${renamed.slice(0, 5).join(", ")}${renamed.length > 5 ? "…" : ""}`,
+      );
+    }
+    return plan;
+  }
+
+  function confirmOverwrite(clash: string[], destLabel: string) {
     return confirmDialog({
       title: "Overwrite files?",
       message: (
@@ -236,11 +274,11 @@ export function SftpPane({
       else items.push({ e, local });
     }
     if (!items.length) return;
-    const existing = dir === localRef.current.path ? localRef.current.entries : [];
-    if (!(await confirmOverwrite(items.map((i) => i.local), existing, "the local folder"))) return;
-    for (const { e, local } of items) {
+    const plan = await planNames("local", sid, dir, items.map(({ e, local }) => ({ name: local, isDir: e.isDir })));
+    if (!plan) return;
+    items.forEach(({ e }, i) => {
       enqueueTransfer(
-        { paneId, sftpId: sid, dir: "down", name: e.name, src: e.path, dst: localJoin(dir, local) },
+        { paneId, sftpId: sid, dir: "down", name: e.name, src: e.path, dst: localJoin(dir, plan[i].name), overwrite: plan[i].overwrite },
         () => {
           if (localRef.current.path === dir) void localRef.current.refresh();
           if (!move) return;
@@ -249,7 +287,7 @@ export function SftpPane({
             .finally(() => void remoteRef.current.refresh());
         },
       );
-    }
+    });
   }
 
   async function upload(entries: FileEntry[], destDir?: string, move = false) {
@@ -260,11 +298,11 @@ export function SftpPane({
       return;
     }
     if (move && !(await confirmMove(entries, "up"))) return;
-    const existing = dir === remoteRef.current.path ? remoteRef.current.entries : [];
-    if (!(await confirmOverwrite(entries.map((e) => e.name), existing, "the remote folder"))) return;
-    for (const e of entries) {
+    const plan = await planNames("remote", sid, dir, entries);
+    if (!plan) return;
+    entries.forEach((e, i) => {
       enqueueTransfer(
-        { paneId, sftpId: sid, dir: "up", name: e.name, src: e.path, dst: posixJoin(dir, e.name) },
+        { paneId, sftpId: sid, dir: "up", name: e.name, src: e.path, dst: posixJoin(dir, plan[i].name), overwrite: plan[i].overwrite },
         () => {
           if (remoteRef.current.path === dir) void remoteRef.current.refresh();
           if (!move) return;
@@ -273,7 +311,7 @@ export function SftpPane({
             .finally(() => void localRef.current.refresh());
         },
       );
-    }
+    });
   }
 
   const onDropFiles = (data: FilesDragData, destDir: string) => {
@@ -283,8 +321,10 @@ export function SftpPane({
 
   // ── open in Notepad (double-click / Enter) ──
   // Local files open directly. Remote files are downloaded to a private temp folder and
-  // opened; every save is uploaded back (like WinSCP's edit). Temp copies are removed when
-  // the pane closes.
+  // opened; every save is uploaded back (like WinSCP's edit). Opening the file again shows what
+  // the server has now: if that is no longer what the copy has, it is downloaded again. Temp
+  // copies are removed when the pane closes (or Hi-Way quits), except ones with changes that
+  // did not get uploaded.
 
   interface EditSession {
     name: string;
@@ -292,11 +332,21 @@ export function SftpPane({
     local: string;
     mtime: number | null;
     busy: boolean;
+    /** the last save did not reach the server */
+    unsent: boolean;
   }
+  /** By temp path. A file can have several: Notepad may still show an older copy. */
   const edits = useRef(new Map<string, EditSession>());
+  /** remote files being opened, so that a second Enter meanwhile does not open them twice */
+  const opening = useRef(new Set<string>());
   const sftpIdRef = useRef(sftpId);
   sftpIdRef.current = sftpId;
   const BIG = 20 * 1024 * 1024;
+
+  /** The server has the copy as saved at `mtime`. If this gets lost, the copy is kept, not deleted. */
+  const noteSynced = (local: string, mtime: number | null) => {
+    if (mtime != null) editTempSynced(local, mtime).catch(() => {});
+  };
 
   async function confirmBig(e: FileEntry) {
     if (e.size <= BIG) return true;
@@ -316,36 +366,64 @@ export function SftpPane({
     openInEditor(e.path).catch((err) => toast.error(`Could not open ${e.name}`, err));
   }
 
+  /** Whether the copy is what to open: it has changes the server lacks, or is what the server has. */
+  async function copyIsCurrent(ed: EditSession, sid: string) {
+    try {
+      const m = await localMtime(ed.local);
+      if (m == null) return false; // deleted
+      if (ed.busy || ed.unsent || m !== ed.mtime) return true;
+      const [there, here] = await Promise.all([sftpStat(sid, [ed.remote]), localList(localParent(ed.local) ?? "")]);
+      if (ed.busy || ed.unsent) return true; // saved meanwhile
+      const copy = here.find((f) => f.name === baseName(ed.local));
+      // transfers keep the modification time, so the same version has the same time and size
+      return !!copy && there[0]?.size === copy.size && there[0].mtime === copy.mtime;
+    } catch {
+      return false; // the download says what is wrong
+    }
+  }
+
   async function editRemote(e: FileEntry) {
     const sid = sftpId;
     if (!sid) return toast.warn("SFTP is not connected");
-    const open = edits.current.get(e.path);
-    if (open) {
-      openInEditor(open.local).catch((err) => toast.error(`Could not open ${e.name}`, err));
+    if (opening.current.has(e.path)) return;
+    opening.current.add(e.path);
+    const opened = () => opening.current.delete(e.path);
+
+    const last = [...edits.current.values()].filter((ed) => ed.remote === e.path).pop();
+    if (last && (await copyIsCurrent(last, sid))) {
+      opened();
+      if (last.unsent) toast.warn(`The last save of ${e.name} is not on the server`, "This is your copy. Save it again to upload it.");
+      openInEditor(last.local).catch((err) => toast.error(`Could not open ${e.name}`, err));
       return;
     }
-    if (!(await confirmBig(e))) return;
+    if (!(await confirmBig(e))) return void opened();
     let local: string;
     try {
+      // never over the older copy: that may still be open in Notepad, with changes not saved yet
       local = await editTempFile(e.name);
     } catch (err) {
+      opened();
       return toast.error(`Could not open ${e.name}`, err);
     }
-    const ed: EditSession = { name: e.name, remote: e.path, local, mtime: null, busy: true };
-    edits.current.set(e.path, ed);
+    const ed: EditSession = { name: e.name, remote: e.path, local, mtime: null, busy: true, unsent: false };
+    edits.current.set(local, ed);
     enqueueTransfer(
-      { paneId, sftpId: sid, dir: "down", name: e.name, src: e.path, dst: local },
+      { paneId, sftpId: sid, dir: "down", name: e.name, src: e.path, dst: local, overwrite: true },
       () => {
-        void localMtime(local).then((m) => {
-          ed.mtime = m;
-          ed.busy = false;
-          return openInEditor(local)
-            .then(() => toast.info(`Editing ${e.name} in Notepad`, "Each save is uploaded back to the server."))
-            .catch((err) => toast.error(`Could not open ${e.name}`, err));
-        });
+        void localMtime(local)
+          .then((m) => {
+            ed.mtime = m;
+            ed.busy = false;
+            noteSynced(local, m);
+            return openInEditor(local);
+          })
+          .then(() => toast.info(`Editing ${e.name} in Notepad`, "Each save is uploaded back to the server."))
+          .catch((err) => toast.error(`Could not open ${e.name}`, err))
+          .finally(opened);
       },
       () => {
-        edits.current.delete(e.path);
+        opened();
+        edits.current.delete(local);
         void editTempCleanup(local).catch(() => {});
       },
     );
@@ -362,16 +440,19 @@ export function SftpPane({
           if (m == null || m === ed.mtime || ed.busy) return;
           ed.busy = true;
           enqueueTransfer(
-            { paneId, sftpId: sid, dir: "up", name: ed.name, src: ed.local, dst: ed.remote },
+            { paneId, sftpId: sid, dir: "up", name: ed.name, src: ed.local, dst: ed.remote, overwrite: true },
             () => {
               ed.mtime = m;
               ed.busy = false;
+              ed.unsent = false;
+              noteSynced(ed.local, m);
               toast.success(`Saved ${ed.name} to the server`);
               if (posixParent(ed.remote) === remoteRef.current.path) void remoteRef.current.refresh();
             },
             () => {
               ed.mtime = m; // don't retry until the next save
               ed.busy = false;
+              ed.unsent = true;
             },
           );
         });
@@ -380,10 +461,21 @@ export function SftpPane({
     const list = edits.current;
     return () => {
       window.clearInterval(timer);
-      for (const ed of list.values()) void editTempCleanup(ed.local).catch(() => {});
+      const ended = [...list.values()].map((ed) => editTempCleanup(ed.local).catch(() => []));
+      void Promise.all(ended).then((kept) => showEditLeftovers(kept.flat()));
       list.clear();
     };
   }, [paneId]);
+
+  // ── reveal: after a rename the list selects the entry again (under its new name) ──
+
+  const [reveal, setReveal] = useState<Record<"local" | "remote", { path: string; seq: number } | null>>({
+    local: null,
+    remote: null,
+  });
+  const revealSeq = useRef(0);
+  const revealIn = (side: "local" | "remote", path: string) =>
+    setReveal((r) => ({ ...r, [side]: { path, seq: ++revealSeq.current } }));
 
   // ── remote file operations ──
 
@@ -395,13 +487,16 @@ export function SftpPane({
       initial: e.name,
       validate: (v) => (!v.trim() ? "Name required" : v.includes("/") ? "Name must not contain /" : null),
     });
-    if (name == null || name === e.name) return;
+    if (name == null || name.trim() === e.name) return revealIn("remote", e.path);
+    const to = posixJoin(posixParent(e.path) ?? "/", name.trim());
     try {
-      await sftpRename(sftpId, e.path, posixJoin(posixParent(e.path) ?? "/", name.trim()));
-      void remote.refresh();
+      await sftpRename(sftpId, e.path, to);
     } catch (err) {
       toast.error("Rename failed", err);
+      return revealIn("remote", e.path);
     }
+    await remoteRef.current.refresh();
+    revealIn("remote", to);
   }
 
   async function remoteDelete(sel: FileEntry[]) {
@@ -492,14 +587,18 @@ export function SftpPane({
 
   async function localRenameEntry(e: FileEntry) {
     const name = await promptDialog({ title: "Rename", label: "New name", initial: e.name, validate: validName });
-    if (name == null || name.trim() === e.name) return;
+    if (name == null || name.trim() === e.name) return revealIn("local", e.path);
     const parent = localParent(e.path) ?? local.path;
+    const to = localJoin(parent, name.trim());
+    let ok = true;
     try {
-      await localRename(e.path, localJoin(parent, name.trim()));
+      await localRename(e.path, to);
     } catch (err) {
+      ok = false;
       toast.error("Rename failed", err);
     }
-    void local.refresh();
+    await localRef.current.refresh();
+    revealIn("local", ok ? to : e.path);
   }
 
   async function localDelete(sel: FileEntry[]) {
@@ -699,13 +798,16 @@ export function SftpPane({
 
   // ── bookmarks (global, Ctrl+O like WinSCP's location profiles) ──
 
+  /** Opens a bookmark's folders. One with both a local and a remote folder turns synchronized
+   * browsing on once both have opened, paired from those two folders. */
   async function goBookmark(b: Bookmark) {
-    const jobs: Promise<void>[] = [];
+    const jobs: Promise<boolean>[] = [];
     if (b.local)
       jobs.push(
         navigateQuietly("local", b.local).then((ok) => {
           if (ok) sync.current.anchor.local = b.local;
           if (!ok) toast.error(`Bookmark “${b.name}”: local folder not found`, b.local);
+          return ok;
         }),
       );
     if (b.remote) {
@@ -715,10 +817,19 @@ export function SftpPane({
           navigateQuietly("remote", b.remote).then((ok) => {
             if (ok) sync.current.anchor.remote = b.remote;
             if (!ok) toast.error(`Bookmark “${b.name}”: remote folder not found`, b.remote);
+            return ok;
           }),
         );
     }
-    await Promise.all(jobs);
+    const results = await Promise.all(jobs);
+    if (!b.local || !b.remote || results.length !== 2 || !results.every(Boolean)) return;
+    const st = sync.current;
+    st.seq++; // a mirror still running from before the bookmark must not move a side
+    st.anchor = { local: b.local, remote: b.remote };
+    if (st.on) return;
+    st.on = true;
+    setSyncOn(true);
+    toast.success("Synchronized browsing is on", "Changing folder on one side changes the other side too.");
   }
 
   const bookmarkCtx = (): BookmarkContext => ({
@@ -784,6 +895,7 @@ export function SftpPane({
           menuFor={localMenu}
           onDelete={(sel) => void localDelete(sel)}
           onRename={(e) => void localRenameEntry(e)}
+          reveal={reveal.local}
           onMkdir={() => void localNewFolder()}
           transferLabel="Upload"
           onTransfer={(sel) => void upload(sel)}
@@ -816,6 +928,7 @@ export function SftpPane({
             menuFor={remoteMenu}
             onDelete={(sel) => void remoteDelete(sel)}
             onRename={(e) => void remoteRename(e)}
+            reveal={reveal.remote}
             onMkdir={() => void remoteMkdir()}
             transferLabel="Download"
             onTransfer={(sel) => void download(sel)}

@@ -34,6 +34,7 @@ async function mayQuit(): Promise<boolean> {
     message: `${what} will be closed.`,
     confirmLabel: "Quit",
     danger: true,
+    overLock: true,
   });
 }
 

@@ -256,6 +256,11 @@ fn remember(sealed: vault::SealedExport) -> String {
     token
 }
 
+/// Forgets every import in progress, with what was decrypted of it (the vault is being locked).
+pub fn forget_all() {
+    with_pending(|m| m.clear());
+}
+
 const EXPIRED: &str = "This import is no longer open; choose the file again";
 
 fn info_from(mut doc: serde_json::Map<String, Value>, file_name: String) -> Result<ImportInfo, String> {
@@ -322,6 +327,18 @@ pub async fn import_cancel(token: String) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// RUSTSEC-2026-0650: serde_json before 1.0.157 overflowed the stack on such a file, which
+    /// ends the whole app. (A regression crashes this test run instead of failing it.)
+    #[test]
+    fn deeply_nested_json_is_refused() {
+        for (open, close) in [("[", "]"), ("{\"a\":", "}")] {
+            for depth in [200, 100_000] {
+                let text = format!("{{\"format\":\"{FORMAT}\",\"version\":{VERSION},\"x\":{}1{}}}", open.repeat(depth), close.repeat(depth));
+                assert!(parse_export(text.as_bytes()).is_err(), "{open} × {depth}");
+            }
+        }
+    }
 
     #[test]
     fn default_name_uses_a_well_formed_date_only() {

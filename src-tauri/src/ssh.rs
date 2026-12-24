@@ -4,10 +4,10 @@
 
 use std::borrow::Cow;
 use std::future::Future;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use russh::client::{self, Handle, KeyboardInteractiveAuthResponse, Msg, Session};
 use russh::keys::agent::client::AgentClient;
@@ -19,12 +19,13 @@ use serde_json::json;
 use tauri::ipc::{Channel as IpcChannel, InvokeResponseBody};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::forward::{self, ForwardState};
+use crate::known_hosts::{self, same_key_type, KnownHost};
 use crate::sftp::{self, SftpState};
 use crate::state::{es, AppState, Conn, HostKeyDecision, RemoteRoutes, Term, TermCmd};
-use crate::store::{self, SessionProfile};
+use crate::store::{self, Secret, SessionProfile};
 
 /// Error prefix telling the UI to prompt for a secret and retry.
 /// Full format: "AUTH_REQUIRED:password:<message>" or "AUTH_REQUIRED:passphrase:<message>".
@@ -38,6 +39,8 @@ pub struct Client {
     pub host: String,
     pub port: u16,
     pub remote_routes: RemoteRoutes,
+    /// true while the user is being asked about the host key (see `within`)
+    pub asking: Arc<watch::Sender<bool>>,
 }
 
 #[derive(Serialize, Clone)]
@@ -67,7 +70,7 @@ impl client::Handler for Client {
             PublicKeyOrCertificate::PublicKey { key, .. } => key.clone(),
             PublicKeyOrCertificate::Certificate(cert) => PublicKey::from(cert.public_key().clone()),
         };
-        verify_host_key(&self.app, &self.host, self.port, &pubkey).await
+        verify_host_key(&self.app, &self.host, self.port, &pubkey, &self.asking).await
     }
 
     async fn server_channel_open_forwarded_tcpip(
@@ -185,69 +188,11 @@ impl client::Handler for Client {
     }
 }
 
-fn known_hosts_path() -> Option<PathBuf> {
-    dirs::home_dir().map(|h| h.join(".ssh").join("known_hosts"))
-}
-
-/// Same key for known_hosts purposes: ssh-rsa / rsa-sha2-256 / rsa-sha2-512 all name one RSA key.
-fn same_key_type(a: &Algorithm, b: &Algorithm) -> bool {
-    matches!((a, b), (Algorithm::Rsa { .. }, Algorithm::Rsa { .. })) || a == b
-}
-
-/// What known_hosts says about a presented host key.
-#[derive(Debug, PartialEq)]
-enum KnownHost {
-    Trusted,
-    /// no entry for this host at all
-    Unknown,
-    /// the host is on record, but with other key(s). Like OpenSSH, a key of a *different type*
-    /// also counts: otherwise a man-in-the-middle could present e.g. an RSA key for a host whose
-    /// Ed25519 key is known and get the mild "unknown host" prompt instead of the warning.
-    Mismatch { known_types: Vec<String> },
-    /// listed in an `@revoked` line: never acceptable
-    Revoked,
-}
-
-fn classify_host_key(host: &str, port: u16, key: &PublicKey, path: &Path) -> KnownHost {
-    if is_revoked(key, path) {
-        return KnownHost::Revoked;
-    }
-    // Err only for a matching entry russh cannot parse — the user's own file, not attacker-reachable.
-    let Ok(entries) = keys::known_hosts::known_host_keys_path(host, port, path) else {
-        return KnownHost::Unknown;
-    };
-    if entries.iter().any(|(_, k)| k.key_data() == key.key_data()) {
-        return KnownHost::Trusted;
-    }
-    if entries.is_empty() {
-        return KnownHost::Unknown;
-    }
-    let mut known_types: Vec<String> = entries.iter().map(|(_, k)| k.algorithm().as_str().to_string()).collect();
-    known_types.sort();
-    known_types.dedup();
-    KnownHost::Mismatch { known_types }
-}
-
-/// `@revoked <hosts> <type> <base64>` lines (OpenSSH): such a key must never be accepted.
-/// russh's known_hosts parser skips marker lines, so check them here (for any host).
-fn is_revoked(key: &PublicKey, path: &Path) -> bool {
-    let Ok(text) = std::fs::read_to_string(path) else { return false };
-    text.lines().any(|l| {
-        let mut f = l.split_whitespace();
-        f.next() == Some("@revoked")
-            && f.nth(2).and_then(|b64| keys::parse_public_key_base64(b64).ok()).is_some_and(|k| k.key_data() == key.key_data())
-    })
-}
-
 /// Host-key algorithms to negotiate with `host`: the key types already in known_hosts first
 /// (what OpenSSH does). A server we know by its RSA key then proves itself with that key
 /// instead of offering a new Ed25519 key we would have to prompt about.
 fn host_key_preference(host: &str, port: u16) -> Option<Vec<Algorithm>> {
-    let known: Vec<Algorithm> = keys::known_hosts::known_host_keys_path(host, port, known_hosts_path()?)
-        .ok()?
-        .into_iter()
-        .map(|(_, k)| k.algorithm())
-        .collect();
+    let known = known_hosts::known_algorithms(host, port, &known_hosts::default_path()?);
     if known.is_empty() {
         return None;
     }
@@ -260,14 +205,24 @@ fn host_key_preference(host: &str, port: u16) -> Option<Vec<Algorithm>> {
     Some(first)
 }
 
-async fn verify_host_key(app: &AppHandle, host: &str, port: u16, key: &PublicKey) -> anyhow::Result<bool> {
-    let path = known_hosts_path().ok_or_else(|| anyhow::anyhow!("cannot locate home directory"))?;
+/// How long the host-key question may stay open.
+const HOST_KEY_QUESTION: Duration = Duration::from_secs(300);
+
+async fn verify_host_key(
+    app: &AppHandle,
+    host: &str,
+    port: u16,
+    key: &PublicKey,
+    asking: &watch::Sender<bool>,
+) -> anyhow::Result<bool> {
+    let path = known_hosts::default_path().ok_or_else(|| anyhow::anyhow!("cannot locate home directory"))?;
     let fingerprint = key.fingerprint(HashAlg::Sha256).to_string();
-    let status = classify_host_key(host, port, key, &path);
+    let status = known_hosts::classify(host, port, key, &path)
+        .map_err(|e| anyhow::anyhow!("cannot check the host key of {host}:{port}, because {} cannot be read: {e}", path.display()))?;
     if status == KnownHost::Revoked {
         anyhow::bail!("the host key of {host}:{port} ({fingerprint}) is marked @revoked in {}", path.display());
     }
-    let session_key = (host.to_string(), port, fingerprint.clone());
+    let session_key = (host.to_lowercase(), port, fingerprint.clone());
     if status == KnownHost::Trusted || app.state::<AppState>().accepted_host_keys.lock().unwrap().contains(&session_key) {
         return Ok(true);
     }
@@ -292,68 +247,21 @@ async fn verify_host_key(app: &AppHandle, host: &str, port: u16, key: &PublicKey
         },
     )?;
 
-    let decision = match tokio::time::timeout(Duration::from_secs(300), rx).await {
-        Ok(Ok(d)) => d,
-        _ => {
-            app.state::<AppState>().hostkey_waiters.lock().unwrap().remove(&request_id);
-            return Ok(false);
-        }
+    asking.send_replace(true);
+    let answer = tokio::time::timeout(HOST_KEY_QUESTION, rx).await;
+    asking.send_replace(false);
+    let Ok(Ok(decision)) = answer else {
+        app.state::<AppState>().hostkey_waiters.lock().unwrap().remove(&request_id);
+        anyhow::bail!("the question about the host key was not answered within {} minutes", HOST_KEY_QUESTION.as_secs() / 60);
     };
     if !decision.accept {
         return Ok(false);
     }
     app.state::<AppState>().accepted_host_keys.lock().unwrap().insert(session_key);
     if decision.remember {
-        remember_host_key(host, port, key, &path)?;
+        known_hosts::remember(host, port, key, &path)?;
     }
     Ok(true)
-}
-
-/// Records `key` for host:port, replacing entries for the same host holding a different key
-/// of the same type (other key types stay, as with OpenSSH's UpdateHostKeys).
-/// The file is rewritten atomically (temp file + rename) so a crash can't truncate it.
-fn remember_host_key(host: &str, port: u16, key: &PublicKey, path: &Path) -> anyhow::Result<()> {
-    let stale: Vec<usize> = keys::known_hosts::known_host_keys_path(host, port, path)?
-        .into_iter()
-        .filter(|(_, k)| same_key_type(&k.algorithm(), &key.algorithm()) && k.key_data() != key.key_data())
-        .map(|(line, _)| line)
-        .collect();
-    if stale.is_empty() {
-        keys::known_hosts::learn_known_hosts_path(host, port, key, path)?;
-        return Ok(());
-    }
-    let text = std::fs::read_to_string(path)?;
-    let mut out = without_known_hosts_lines(&text, &stale);
-    if !out.is_empty() && !out.ends_with('\n') {
-        out.push('\n');
-    }
-    let entry = if port == 22 { host.to_string() } else { format!("[{host}]:{port}") };
-    out.push_str(&format!("{entry} {}\n", key.to_openssh()?));
-    let tmp = path.with_extension("hiway-tmp");
-    {
-        use std::io::Write;
-        let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(out.as_bytes())?;
-        f.sync_all()?; // on disk before the rename, or a power cut can leave known_hosts empty
-    }
-    std::fs::rename(&tmp, path)?;
-    Ok(())
-}
-
-/// Drops known_hosts entries by the line numbers russh's `known_host_keys_path` reports.
-/// Those numbers do NOT count comment lines (lines starting with '#'), so they can't be used
-/// as plain file line numbers — doing so deletes the wrong host's entry.
-fn without_known_hosts_lines(text: &str, russh_lines: &[usize]) -> String {
-    let mut n = 0;
-    text.split_inclusive('\n')
-        .filter(|l| {
-            if l.starts_with('#') {
-                return true;
-            }
-            n += 1;
-            !russh_lines.contains(&n)
-        })
-        .collect()
 }
 
 /// Rejects host names that could inject entries into known_hosts (whitespace, newlines,
@@ -387,14 +295,14 @@ pub struct ConnInfo {
 pub struct ConnectRequest {
     pub session_id: Option<String>,
     pub profile: Option<SessionProfile>,
-    pub password: Option<String>,
-    pub passphrase: Option<String>,
+    pub password: Option<Secret>,
+    pub passphrase: Option<Secret>,
 }
 
 #[derive(Default, Clone)]
 struct Secrets {
-    password: Option<String>,
-    passphrase: Option<String>,
+    password: Option<Secret>,
+    passphrase: Option<Secret>,
 }
 
 fn config(host: &str, port: u16) -> Arc<client::Config> {
@@ -414,6 +322,28 @@ fn config(host: &str, port: u16) -> Arc<client::Config> {
 }
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// Runs a connection attempt for at most `limit`, or None when it takes longer. The clock stands
+/// still while the user is being asked about the host key: checking a fingerprint takes time, and
+/// a connection that gives up meanwhile teaches people to accept without looking.
+async fn within<T>(limit: Duration, asking: &watch::Sender<bool>, attempt: impl Future<Output = T>) -> Option<T> {
+    let mut asking = asking.subscribe();
+    let mut left = limit;
+    tokio::pin!(attempt);
+    loop {
+        let paused = *asking.borrow_and_update();
+        let since = Instant::now();
+        tokio::select! {
+            r = &mut attempt => return Some(r),
+            () = tokio::time::sleep(left), if !paused => return None,
+            Ok(()) = asking.changed() => {
+                if !paused {
+                    left = left.saturating_sub(since.elapsed());
+                }
+            }
+        }
+    }
+}
 
 fn conn_err(e: anyhow::Error) -> String {
     let s = format!("{e:#}");
@@ -438,12 +368,14 @@ fn establish<'a>(
         validate_target(profile)?;
         let conn_id = uuid::Uuid::new_v4().to_string();
         let routes: RemoteRoutes = Default::default();
+        let asking = Arc::new(watch::Sender::new(false));
         let handler = Client {
             app: app.clone(),
             conn_id: conn_id.clone(),
             host: profile.host.clone(),
             port: profile.port,
             remote_routes: routes.clone(),
+            asking: asking.clone(),
         };
 
         let jump_id = profile.jump_session_id.clone().filter(|s| !s.trim().is_empty());
@@ -470,18 +402,19 @@ fn establish<'a>(
                 .await
                 .map_err(|e| format!("jump host could not reach {}:{}: {e}", profile.host, profile.port))?;
             let cfg = config(&profile.host, profile.port);
-            let h = tokio::time::timeout(CONNECT_TIMEOUT, client::connect_stream(cfg, ch.into_stream(), handler))
+            let h = within(CONNECT_TIMEOUT, &asking, client::connect_stream(cfg, ch.into_stream(), handler))
                 .await
-                .map_err(|_| format!("SSH handshake with {}:{} timed out", profile.host, profile.port))?
+                .ok_or_else(|| format!("SSH handshake with {}:{} timed out", profile.host, profile.port))?
                 .map_err(conn_err)?;
             (h, Some(jconn))
         } else {
-            let h = tokio::time::timeout(
+            let h = within(
                 CONNECT_TIMEOUT,
+                &asking,
                 client::connect(config(&profile.host, profile.port), (profile.host.as_str(), profile.port), handler),
             )
             .await
-            .map_err(|_| format!("connection to {}:{} timed out", profile.host, profile.port))?
+            .ok_or_else(|| format!("connection to {}:{} timed out", profile.host, profile.port))?
             .map_err(conn_err)?;
             (h, None)
         };
@@ -520,7 +453,7 @@ async fn authenticate(h: &mut Handle<Client>, p: &SessionProfile, s: &Secrets) -
                 .ok_or("no private key file is set for this session")?;
             let path = expand_tilde(path);
             let text = std::fs::read_to_string(&path).map_err(|e| format!("cannot read key {}: {e}", path.display()))?;
-            let key = match keys::decode_secret_key(&text, s.passphrase.as_deref()) {
+            let key = match keys::decode_secret_key(&text, s.passphrase.as_ref().map(|p| p.as_str())) {
                 Ok(k) => k,
                 Err(keys::Error::KeyIsEncrypted) => {
                     return Err(format!("{AUTH_REQUIRED}passphrase:Key {} is protected by a passphrase", path.display()));
@@ -779,8 +712,10 @@ pub async fn ssh_hostkey_respond(
     accept: bool,
     remember: bool,
 ) -> Result<(), String> {
-    if let Some(tx) = state.hostkey_waiters.lock().unwrap().remove(&request_id) {
-        let _ = tx.send(HostKeyDecision { accept, remember });
+    let waiter = state.hostkey_waiters.lock().unwrap().remove(&request_id);
+    let sent = waiter.is_some_and(|tx| tx.send(HostKeyDecision { accept, remember }).is_ok());
+    if accept && !sent {
+        return Err("This connection attempt is over, so the key was not accepted. Connect again to get the question once more.".into());
     }
     Ok(())
 }
@@ -905,74 +840,65 @@ pub fn term_close(state: State<'_, AppState>, term_id: String) -> Result<(), Str
 mod tests {
     use super::*;
 
-    fn key(alg: &str) -> PublicKey {
-        crate::keys::generate_private(alg).unwrap().public_key().clone()
+    struct TestServer;
+    impl russh::server::Handler for TestServer {
+        type Error = russh::Error;
     }
 
-    fn line(host: &str, k: &PublicKey) -> String {
-        format!("{host} {}\n", k.to_openssh().unwrap())
+    /// Answers the host-key question after `think`; `asks` = tells the clock about it.
+    struct SlowUser {
+        think: Duration,
+        asks: bool,
+        asking: Arc<watch::Sender<bool>>,
     }
-
-    fn temp_known_hosts(text: &str) -> PathBuf {
-        let p = std::env::temp_dir().join(format!("hiway-kh-{}", uuid::Uuid::new_v4()));
-        std::fs::write(&p, text).unwrap();
-        p
-    }
-
-    #[test]
-    fn host_key_classification() {
-        let ed = key("ed25519");
-        let ec = key("ecdsa-p256");
-        let other_ed = key("ed25519");
-        let p = temp_known_hosts(&format!("{}{}", line("a.example", &ed), line("[b.example]:2222", &ed)));
-
-        assert_eq!(classify_host_key("a.example", 22, &ed, &p), KnownHost::Trusted);
-        assert_eq!(classify_host_key("b.example", 2222, &ed, &p), KnownHost::Trusted);
-        assert_eq!(classify_host_key("c.example", 22, &ed, &p), KnownHost::Unknown);
-        // same type, different key: changed
-        assert!(matches!(classify_host_key("a.example", 22, &other_ed, &p), KnownHost::Mismatch { .. }));
-        // MITM presenting a *different key type* must also be flagged, not reported as "unknown"
-        match classify_host_key("a.example", 22, &ec, &p) {
-            KnownHost::Mismatch { known_types } => assert_eq!(known_types, ["ssh-ed25519"]),
-            other => panic!("type switch not detected: {other:?}"),
+    impl client::Handler for SlowUser {
+        type Error = russh::Error;
+        async fn check_server_key(&mut self, _: &PublicKeyOrCertificate) -> Result<bool, Self::Error> {
+            self.asking.send_replace(self.asks);
+            tokio::time::sleep(self.think).await;
+            self.asking.send_replace(false);
+            Ok(true)
         }
-        std::fs::remove_file(&p).unwrap();
     }
 
-    #[test]
-    fn revoked_keys_are_refused() {
-        let ed = key("ed25519");
-        let p = temp_known_hosts(&format!("@revoked * {}\n{}", ed.to_openssh().unwrap(), line("a.example", &ed)));
-        assert_eq!(classify_host_key("a.example", 22, &ed, &p), KnownHost::Revoked);
-        std::fs::remove_file(&p).unwrap();
+    /// A real handshake over a pipe, with `limit` for the connection.
+    async fn handshake(limit: Duration, think: Duration, asks: bool) -> Option<bool> {
+        let (a, b) = tokio::io::duplex(256 * 1024);
+        let cfg = russh::server::Config { keys: vec![crate::keys::generate_private("ed25519").unwrap()], ..Default::default() };
+        tokio::spawn(async move {
+            if let Ok(s) = russh::server::run_stream(Arc::new(cfg), b, TestServer).await {
+                let _ = s.await;
+            }
+        });
+        let asking = Arc::new(watch::Sender::new(false));
+        let user = SlowUser { think, asks, asking: asking.clone() };
+        within(limit, &asking, client::connect_stream(Arc::new(client::Config::default()), a, user)).await.map(|r| r.is_ok())
     }
 
-    #[test]
-    fn replacing_a_changed_key_removes_the_right_line() {
-        let other = key("ed25519");
-        let old = key("ed25519");
-        let new = key("ed25519");
-        let ec = key("ecdsa-p256");
-        let text = format!(
-            "# managed by ops\n# second comment\n{}{}{}",
-            line("other.example", &other),
-            line("target.example", &old),
-            line("target.example", &ec),
-        );
-        let p = temp_known_hosts(&text);
-        // russh numbers entries without counting comment lines: target is "line 2", not file line 4.
-        let reported = keys::known_hosts::known_host_keys_path("target.example", 22, &p).unwrap();
-        assert_eq!(reported[0].0, 2);
+    #[tokio::test]
+    async fn the_connect_clock_stops_while_the_host_key_question_is_open() {
+        let (limit, think) = (Duration::from_secs(2), Duration::from_secs(4));
+        let (asked, stalled) = tokio::join!(handshake(limit, think, true), handshake(limit, think, false));
+        assert_eq!(asked, Some(true), "gave up although only the user was slow");
+        assert_eq!(stalled, None, "a connection that hangs must still time out");
+    }
 
-        remember_host_key("target.example", 22, &new, &p).unwrap();
-        let after = std::fs::read_to_string(&p).unwrap();
-        assert!(after.starts_with("# managed by ops\n# second comment\n"));
-        assert!(after.contains(&line("other.example", &other)), "deleted another host's key:\n{after}");
-        assert!(!after.contains(&old.to_openssh().unwrap()), "stale key kept:\n{after}");
-        assert!(after.contains(&line("target.example", &ec)), "other key type should stay");
-        assert!(after.ends_with(&line("target.example", &new)));
-        assert_eq!(classify_host_key("target.example", 22, &new, &p), KnownHost::Trusted);
-        std::fs::remove_file(&p).unwrap();
+    #[tokio::test]
+    async fn time_before_and_after_the_question_counts() {
+        let asking = watch::Sender::new(false);
+        let ms = Duration::from_millis;
+        let attempt = |after: u64| {
+            let asking = &asking;
+            async move {
+                tokio::time::sleep(ms(600)).await;
+                asking.send_replace(true);
+                tokio::time::sleep(ms(1500)).await;
+                asking.send_replace(false);
+                tokio::time::sleep(ms(after)).await;
+            }
+        };
+        assert!(within(ms(1000), &asking, attempt(50)).await.is_some());
+        assert!(within(ms(1000), &asking, attempt(900)).await.is_none());
     }
 
     #[test]
