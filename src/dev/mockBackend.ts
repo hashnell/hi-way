@@ -27,7 +27,7 @@ const folders: Folder[] = [
   { id: "f-lab", name: "Home lab", parentId: null },
 ];
 /** to be changed from the console or a test */
-const mock = { down: false, connects: 0, edited: [] as unknown[], latest: new URLSearchParams(location.search).has("update") ? "9.9.9" : "0.2.0" };
+const mock = { down: false, connects: 0, edited: [] as unknown[], latest: new URLSearchParams(location.search).has("update") ? "9.9.9" : "0.3.0" };
 const base = (p: Partial<SessionProfile>): SessionProfile => ({
   id: p.name ? `mock-${p.name}` : crypto.randomUUID(), // the same after a reload: saved tabs refer to it
   name: "",
@@ -611,7 +611,7 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
     case "update_check":
       await sleep(400);
       if (mock.down) throw "GitHub could not be reached (Windows error 12007)";
-      return { current: "0.2.0", latest: mock.latest, newer: mock.latest !== "0.2.0" };
+      return { current: "0.3.0", latest: mock.latest, newer: mock.latest !== "0.3.0" };
     case "conn_list":
       return [...conns.entries()].map(([connId, c]) => ({ connId, label: c.label, sessionId: c.sessionId }));
     case "ssh_hostkey_respond":
