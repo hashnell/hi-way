@@ -1,7 +1,7 @@
 import { useMemo, useRef } from "react";
 import { cls } from "../lib/util";
 import { closePaneAction } from "../state/actions";
-import { type Tab, getApp, useApp } from "../state/app";
+import { type Tab, getApp, isProduction, useApp } from "../state/app";
 import { openSftp } from "../state/connect";
 import { type SplitRect, computeRects, listPanes } from "../state/layout";
 import { SftpPane } from "../sftp/SftpPane";
@@ -102,15 +102,16 @@ function PaneFrame({ paneId, tab, focused, visible, multi }: { paneId: string; t
   const pane = useApp((s) => s.panes[paneId]);
   const conn = useApp((s) => (pane ? s.connections[pane.connId] : undefined));
   const session = useApp((s) => (conn?.sessionId ? s.sessions.find((x) => x.id === conn.sessionId) : undefined));
+  const production = useApp((s) => isProduction(s, pane?.connId));
   if (!pane) return null;
   const live = conn?.status === "connected";
   const title = (session?.name ? `${session.name} · ` : "") + (conn?.label ?? "closed connection");
   const statusCls =
-    pane.status === "open" && live ? "ok" : pane.status === "opening" || conn?.status === "reconnecting" ? "busy" : "bad";
+    conn?.lazy ? "off" : pane.status === "open" && live ? "ok" : pane.status === "opening" || conn?.status === "reconnecting" ? "busy" : "bad";
   return (
     <div
       data-pane-id={paneId}
-      className={cls("pane", focused && multi && "pane--focused", tab.broadcast && pane.kind === "terminal" && "pane--broadcast")}
+      className={cls("pane", focused && multi && "pane--focused", production && "pane--production", tab.broadcast && pane.kind === "terminal" && "pane--broadcast")}
       onMouseDownCapture={() => getApp().focusPane(paneId)}
     >
       <div className="pane__head" onDoubleClick={() => getApp().toggleZoom(tab.id)}>
@@ -120,6 +121,11 @@ function PaneFrame({ paneId, tab, focused, visible, multi }: { paneId: string; t
           {pane.kind === "sftp" ? "SFTP · " : ""}
           {title}
         </span>
+        {production && (
+          <span className="badge badge--danger" title="Marked as a production server in its session">
+            PRODUCTION
+          </span>
+        )}
         {tab.broadcast && pane.kind === "terminal" && <span className="badge badge--warn">BROADCAST</span>}
         {tab.zoomedPaneId === paneId && <span className="badge">ZOOM</span>}
         <span className="pane__actions">

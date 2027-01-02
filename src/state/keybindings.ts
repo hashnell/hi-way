@@ -2,13 +2,14 @@
 // Registered on window in the capture phase so consumed keys never reach xterm.
 import { showKeyHelp } from "../dialogs/KeyHelp";
 import { openSnippetManager } from "../dialogs/SnippetDialogs";
+import { openNote } from "../notes/NoteEditor";
 import { copySelection, focusTerm, pasteInto, sendInput } from "../terminal/registry";
-import { closePaneAction, closeTabAction, renameTabAction } from "./actions";
+import { closePaneAction, closeTabAction, renameTabAction, toggleBroadcastAction } from "./actions";
 import { getActiveTab, getApp, getFocusedPane } from "./app";
 import { duplicateTab, openSftp } from "./connect";
 import { lockNow } from "./lock";
 import { comboLiteral, getSettings, matchCombo, parseCombo } from "./settings";
-import { anyModalOpen, useUi } from "./ui";
+import { anyModalOpen, runEscape, useUi } from "./ui";
 import { vaultOpen } from "./vault";
 import { handleZoomKey } from "./zoom";
 
@@ -95,7 +96,7 @@ export function runPrefixCommand(key: string): boolean {
       void renameTabAction();
       return true;
     case "s":
-      app.toggleBroadcast();
+      void toggleBroadcastAction();
       return true;
     case "f":
       openSftp();
@@ -150,6 +151,9 @@ function handleDirect(e: KeyboardEvent): boolean {
         return true;
       case "KeyS":
         openSnippetManager();
+        return true;
+      case "KeyN":
+        openNote(null);
         return true;
     }
   }
@@ -207,6 +211,7 @@ function onKeyDown(e: KeyboardEvent) {
       const top = ui.modals[ui.modals.length - 1];
       if (top) {
         consume(e);
+        if (runEscape()) return;
         top.onDismiss?.();
         ui.closeModal(top.id);
       }

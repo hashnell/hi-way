@@ -6,11 +6,14 @@ import { openForwardManager } from "../dialogs/ForwardManager";
 import { openImportDialog } from "../dialogs/ImportDialog";
 import { showKeyHelp } from "../dialogs/KeyHelp";
 import { openKeyManager } from "../dialogs/KeyManager";
+import { openKnownHosts } from "../dialogs/KnownHosts";
 import { promptDialog } from "../dialogs/Modal";
 import { openSessionEditor } from "../dialogs/SessionEditor";
 import { openSettings } from "../dialogs/SettingsDialog";
 import { openSnippetManager, snippetMenuItems } from "../dialogs/SnippetDialogs";
 import { cls, parseQuickConnect, uuid } from "../lib/util";
+import { openNotesBoard } from "../notes/NotesBoard";
+import { openNote } from "../notes/NoteEditor";
 import { getActiveTab, getApp, getFocusedPane, useApp } from "../state/app";
 import { listPanes } from "../state/layout";
 import { bookmarkMenuItems, bookmarkTarget, openBookmarkManager } from "../dialogs/BookmarkDialogs";
@@ -20,6 +23,7 @@ import { useSettings } from "../state/settings";
 import { getLocalShells, openLocalShell } from "../state/local";
 import { setQuickHistory, useQuickHistory } from "../state/history";
 import { type MenuItem, showMenu, toast } from "../state/ui";
+import { checkForUpdates } from "../state/updates";
 import { Icon, Logo } from "./Icon";
 
 /** The SFTP pane bookmarks should jump: the focused pane if it is one, else the first in the active tab. */
@@ -58,6 +62,7 @@ export function Toolbar() {
       { label: "New session…", onClick: () => openSessionEditor(null) },
       ...shells,
       { label: "SSH key manager…", onClick: () => openKeyManager() },
+      { label: "Known hosts…", onClick: () => openKnownHosts() },
       {
         label: "Port forwarding…",
         disabled: !hasFocusConn,
@@ -68,6 +73,8 @@ export function Toolbar() {
       },
       { label: "Open SFTP for current connection", disabled: !hasFocusConn, onClick: () => openSftp() },
       { label: "Snippets…", shortcut: "Ctrl+Shift+S", onClick: () => openSnippetManager() },
+      { label: "New note…", shortcut: "Ctrl+Shift+N", onClick: () => openNote(null) },
+      { label: "All notes…", onClick: () => openNotesBoard() },
       { label: "SFTP bookmarks…", onClick: () => openBookmarkManager(bookmarkTarget(activeSftpPaneId())) },
       { separator: true },
       { label: "Lock now", shortcut: "Ctrl+Shift+L", onClick: () => void lockNow() },
@@ -76,6 +83,7 @@ export function Toolbar() {
       { label: "Import settings / data…", onClick: () => void openImportDialog() },
       { label: "Keyboard shortcuts", shortcut: "Prefix ?", onClick: () => showKeyHelp() },
       { separator: true },
+      { label: "Check for updates", onClick: () => void checkForUpdates() },
       { label: "About Hi-Way", onClick: () => showAbout() },
     ]);
   };

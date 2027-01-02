@@ -19,8 +19,24 @@ export interface Settings {
   /** SFTP: files / folders copied at once, all panes together */
   maxTransfers: number;
   cursorBlink: boolean;
+  /** connect again by itself after a network drop or the PC's sleep */
+  autoReconnect: boolean;
+  /** open the tabs of the last time again at the next start */
+  restoreTabs: boolean;
+  /** ask GitHub once a day whether there is a newer Hi-Way */
+  checkUpdates: boolean;
+  /** full path of the program files are edited with; "" = Notepad */
+  editorPath: string;
+  /** colour these words in terminal output; each list separated by commas */
+  highlight: boolean;
+  highlightRed: string;
+  highlightYellow: string;
+  highlightGreen: string;
   sidebarCollapsed: boolean;
   sidebarWidth: number;
+  /** the notes at the bottom of the sidebar */
+  notesCollapsed: boolean;
+  notesHeight: number;
   /** whole-app zoom factor (1 = 100%), one of ZOOM_LEVELS in state/zoom.ts */
   uiZoom: number;
 }
@@ -42,8 +58,18 @@ export const DEFAULT_SETTINGS: Settings = {
   autoLockMinutes: 0,
   maxTransfers: 5,
   cursorBlink: true,
+  autoReconnect: true,
+  restoreTabs: true,
+  checkUpdates: true,
+  editorPath: "",
+  highlight: true,
+  highlightRed: "error, errors, failed, failure, failures, fail, fatal, critical, panic, exception, denied, refused, unreachable, timed out",
+  highlightYellow: "warning, warnings, warn, deprecated, timeout, skipped",
+  highlightGreen: "success, successful, successfully, succeeded, ok, passed, completed",
   sidebarCollapsed: false,
   sidebarWidth: 250,
+  notesCollapsed: false,
+  notesHeight: 300,
   uiZoom: 1,
 };
 
@@ -76,8 +102,23 @@ export function settingsData(s: SettingsStore = useSettings.getState()): Setting
   return data;
 }
 
+/**
+ * Settings that belong to this PC. They are not put into a backup and, above all, not taken from
+ * one: a file from someone else must not choose which program Hi-Way starts.
+ */
+const THIS_PC: readonly (keyof Settings)[] = ["editorPath"];
+
+/** The settings for a backup file. */
+export function exportableSettings(): Partial<Settings> {
+  const data: Partial<Settings> = settingsData();
+  for (const k of THIS_PC) delete data[k];
+  return data;
+}
+
 export const MAX_AUTO_LOCK = 1440; // a day
 export const MAX_TRANSFERS = 20;
+export const MIN_NOTES_HEIGHT = 120;
+export const MAX_NOTES_HEIGHT = 1200;
 
 const LIMITS: Partial<Record<keyof Settings, [number, number]>> = {
   autoLockMinutes: [0, MAX_AUTO_LOCK],
@@ -85,6 +126,7 @@ const LIMITS: Partial<Record<keyof Settings, [number, number]>> = {
   fontSize: [8, 32],
   scrollback: [0, 200000],
   sidebarWidth: [180, 480],
+  notesHeight: [MIN_NOTES_HEIGHT, MAX_NOTES_HEIGHT],
   uiZoom: [0.5, 2],
 };
 const WHOLE: readonly (keyof Settings)[] = ["autoLockMinutes", "maxTransfers"];
@@ -94,6 +136,8 @@ const CHOICES: Partial<Record<keyof Settings, readonly string[]>> = {
 };
 
 const MAX_FONT_FAMILY = 300;
+export const MAX_WORD_LIST = 4000;
+const WORD_LISTS: readonly (keyof Settings)[] = ["highlightRed", "highlightYellow", "highlightGreen"];
 
 /**
  * A prefix key the keybindings can use: a key with Ctrl, Alt or Meta held (a plain letter
@@ -112,7 +156,7 @@ export function usablePrefixKey(s: string): boolean {
 export function importableSettings(raw: Record<string, unknown>): Partial<Settings> {
   const patch: Partial<Settings> = {};
   for (const key of Object.keys(DEFAULT_SETTINGS) as (keyof Settings)[]) {
-    if (!Object.prototype.hasOwnProperty.call(raw, key)) continue;
+    if (THIS_PC.includes(key) || !Object.prototype.hasOwnProperty.call(raw, key)) continue;
     const v = raw[key];
     if (typeof v !== typeof DEFAULT_SETTINGS[key]) continue;
     if (typeof v === "number") {
@@ -124,6 +168,7 @@ export function importableSettings(raw: Record<string, unknown>): Partial<Settin
     if (key === "theme" && !THEMES.some((t) => t.key === v)) continue;
     if (key === "prefixKey" && !usablePrefixKey(v as string)) continue;
     if (key === "fontFamily" && (!(v as string).trim() || (v as string).length > MAX_FONT_FAMILY)) continue;
+    if (WORD_LISTS.includes(key) && (v as string).length > MAX_WORD_LIST) continue;
     (patch as Record<string, unknown>)[key] = v;
   }
   return patch;

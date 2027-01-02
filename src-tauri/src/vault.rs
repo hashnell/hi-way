@@ -1,6 +1,7 @@
 //! The vault: everything Hi-Way remembers for the user — saved sessions with their passwords,
-//! session folders, SFTP bookmarks, snippets and quick-connect history — in one encrypted file,
-//! %APPDATA%\Hi-Way\vault.dat. Nothing of it is ever written to disk in plain text.
+//! session folders, SFTP bookmarks, snippets, notes and quick-connect history — in one encrypted
+//! file, %APPDATA%\Hi-Way\vault.dat. Nothing of it is ever written to disk in plain text. (Images
+//! in notes are encrypted files of their own; their keys are in the vault. See notes.rs.)
 //!
 //! The contents (JSON) are sealed with XChaCha20-Poly1305 under a random 256-bit data key.
 //! The data key is stored wrapped:
@@ -29,15 +30,16 @@ use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::forward::ForwardSpec;
+use crate::notes;
 use crate::store::{Folder, StoredSession};
 
-const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
+pub const B64: base64::engine::GeneralPurpose = base64::engine::general_purpose::STANDARD;
 const FORMAT: &str = "hi-way-vault";
 const VERSION: u32 = 1;
 const AAD_DATA: &[u8] = b"hi-way-vault/1/data";
 const AAD_KEY: &[u8] = b"hi-way-vault/1/key";
-const KEY_LEN: usize = 32;
-const NONCE_LEN: usize = 24;
+pub const KEY_LEN: usize = 32;
+pub const NONCE_LEN: usize = 24;
 const SALT_LEN: usize = 16;
 
 /// Argon2id cost for new / changed master passwords (stored in the file, so it can be raised later).
@@ -51,11 +53,13 @@ const KDF_M_KIB_MAX: u32 = 1024 * 1024;
 const KDF_T_MAX: u32 = 64;
 const KDF_P_MAX: u32 = 16;
 
+const WRONG_PASSWORD: &str = "Wrong master password";
+
 const CONFLICT: &str = "Another Hi-Way window has changed the vault since this window opened it, so this change was \
      not saved (saving would undo the other window's changes). Close this window and start Hi-Way again.";
 
 /// Lists the UI may keep in the vault (everything else is rejected).
-const ITEM_KINDS: &[&str] = &["bookmarks", "snippets", "quickHistory"];
+const ITEM_KINDS: &[&str] = &["bookmarks", "snippets", "quickHistory", notes::NOTES];
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 #[serde(rename_all = "lowercase")]
@@ -91,11 +95,21 @@ struct Envelope {
     data: String,
 }
 
-/// The lists the UI keeps (`ITEM_KINDS`), by kind. People keep passwords in snippets too, so
-/// their text is wiped like saved passwords are.
+/// The lists the UI keeps (`ITEM_KINDS`), by kind, and the keys of the images in notes
+/// (`notes::KEYS`). People keep passwords in snippets and notes too, so their text is wiped like
+/// saved passwords are.
 #[derive(Serialize, Deserialize, Clone, Default)]
 #[serde(transparent)]
 pub struct Items(BTreeMap<String, serde_json::Value>);
+
+impl Items {
+    /// Sets a list; the one it replaces is wiped.
+    pub fn put(&mut self, kind: String, list: serde_json::Value) {
+        if let Some(mut old) = self.0.insert(kind, list) {
+            wipe(&mut old);
+        }
+    }
+}
 
 impl std::ops::Deref for Items {
     type Target = BTreeMap<String, serde_json::Value>;
@@ -245,7 +259,7 @@ fn write_vault_at(path: &Path, o: &Open, data: &VaultData) -> Result<String, Str
 
 // ───────────────────────── crypto ─────────────────────────
 
-fn random<const N: usize>() -> [u8; N] {
+pub fn random<const N: usize>() -> [u8; N] {
     let mut b = [0u8; N];
     rand::rng().fill_bytes(&mut b);
     b
@@ -255,7 +269,7 @@ fn cipher(key: &[u8; KEY_LEN]) -> XChaCha20Poly1305 {
     XChaCha20Poly1305::new_from_slice(key).expect("32-byte key")
 }
 
-fn seal(key: &[u8; KEY_LEN], msg: &[u8], aad: &[u8]) -> Result<([u8; NONCE_LEN], Vec<u8>), String> {
+pub fn seal(key: &[u8; KEY_LEN], msg: &[u8], aad: &[u8]) -> Result<([u8; NONCE_LEN], Vec<u8>), String> {
     let nonce = random::<NONCE_LEN>();
     let out = cipher(key)
         .encrypt(&XNonce::from(nonce), Payload { msg, aad })
@@ -263,7 +277,7 @@ fn seal(key: &[u8; KEY_LEN], msg: &[u8], aad: &[u8]) -> Result<([u8; NONCE_LEN],
     Ok((nonce, out))
 }
 
-fn open_sealed(key: &[u8; KEY_LEN], nonce: &[u8], sealed: &[u8], aad: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+pub fn open_sealed(key: &[u8; KEY_LEN], nonce: &[u8], sealed: &[u8], aad: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
     let nonce: [u8; NONCE_LEN] = nonce.try_into().ok()?;
     cipher(key)
         .decrypt(&XNonce::from(nonce), Payload { msg: sealed, aad })
@@ -305,7 +319,7 @@ fn wrap_key(key: &[u8; KEY_LEN], password: Option<&str>) -> Result<(Mode, Option
     }
 }
 
-/// Recovers the data key. Err("wrong master password") is the only error a user can fix by retrying.
+/// Recovers the data key. Err(WRONG_PASSWORD) is the only error a user can fix by retrying.
 fn unwrap_key(mode: Mode, kdf: Option<&Kdf>, wrapped: &str, password: Option<&str>) -> Result<Zeroizing<[u8; KEY_LEN]>, String> {
     let outer = B64.decode(wrapped).map_err(|e| format!("damaged vault key: {e}"))?;
     let inner = Zeroizing::new(dpapi::unprotect(&outer)?);
@@ -318,11 +332,18 @@ fn unwrap_key(mode: Mode, kdf: Option<&Kdf>, wrapped: &str, password: Option<&st
                 return Err("damaged vault key".into());
             }
             let kek = derive(pw, kdf)?;
-            open_sealed(&kek, &inner[..NONCE_LEN], &inner[NONCE_LEN..], AAD_KEY).ok_or("Wrong master password")?
+            open_sealed(&kek, &inner[..NONCE_LEN], &inner[NONCE_LEN..], AAD_KEY).ok_or(WRONG_PASSWORD)?
         }
     };
     let key: [u8; KEY_LEN] = key_bytes.as_slice().try_into().map_err(|_| "damaged vault key".to_string())?;
     Ok(Zeroizing::new(key))
+}
+
+/// Err(WRONG_PASSWORD) unless `password` is the master password in use: for what takes more than
+/// access to an unlocked window.
+fn prove_password(kdf: Option<&Kdf>, wrapped: &str, key: &[u8; KEY_LEN], password: &str) -> Result<(), String> {
+    let found = unwrap_key(Mode::Password, kdf, wrapped, Some(password))?;
+    if *found == *key { Ok(()) } else { Err(WRONG_PASSWORD.into()) }
 }
 
 fn decrypt_data(key: &[u8; KEY_LEN], env: &Envelope) -> Result<VaultData, String> {
@@ -358,6 +379,12 @@ impl NewKey {
 /// Seals the vault under a new data key and writes it. If that fails, `o` stays as it was.
 fn adopt_key_at(path: &Path, o: &mut Open, new: NewKey) -> Result<(), String> {
     use std::mem::replace;
+    // without a master password nothing could open a locked note: the locks go with it
+    let unlocked = (new.mode == Mode::Windows).then(|| {
+        let mut data = o.data.clone();
+        notes::remove_locks(&mut data);
+        data
+    });
     let old = NewKey {
         mode: replace(&mut o.mode, new.mode),
         kdf: replace(&mut o.kdf, new.kdf),
@@ -365,9 +392,12 @@ fn adopt_key_at(path: &Path, o: &mut Open, new: NewKey) -> Result<(), String> {
         key: replace(&mut o.key, new.key),
     };
     let old_fresh = replace(&mut o.fresh_key, true);
-    match write_vault_at(path, o, &o.data) {
+    match write_vault_at(path, o, unlocked.as_ref().unwrap_or(&o.data)) {
         Ok(nonce) => {
             o.disk_nonce = Some(nonce);
+            if let Some(data) = unlocked {
+                o.data = data;
+            }
             Ok(())
         }
         Err(e) => {
@@ -378,8 +408,8 @@ fn adopt_key_at(path: &Path, o: &mut Open, new: NewKey) -> Result<(), String> {
     }
 }
 
-/// Runs Argon2 / DPAPI work off the async runtime threads.
-async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
+/// Runs slow work (Argon2, DPAPI, large files) off the async runtime threads.
+pub async fn blocking<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
     tauri::async_runtime::spawn_blocking(f).await.map_err(|e| e.to_string())?
 }
 
@@ -391,6 +421,35 @@ pub fn read<R>(f: impl FnOnce(&VaultData) -> R) -> Result<R, String> {
     let g = VAULT.lock().unwrap();
     let o = g.as_ref().ok_or(LOCKED)?;
     Ok(f(&o.data))
+}
+
+/// Fails unless `password` is the master password. Where there is none, nothing is asked for.
+pub async fn check_master_password(password: Zeroizing<String>) -> Result<(), String> {
+    let (mode, kdf, wrapped, key) = {
+        let g = VAULT.lock().unwrap();
+        let o = g.as_ref().ok_or(LOCKED)?;
+        (o.mode, o.kdf.clone(), o.wrapped_key.clone(), o.key.clone())
+    };
+    blocking(move || match mode {
+        Mode::Windows => Ok(()),
+        Mode::Password => prove_password(kdf.as_ref(), &wrapped, &key, &password),
+    })
+    .await
+}
+
+/// Seals something that is kept in a file of its own, under the vault's data key: readable only
+/// while the vault is open, and only until the next change of the master password.
+pub fn seal_beside(msg: &[u8], aad: &[u8]) -> Result<Vec<u8>, String> {
+    let g = VAULT.lock().unwrap();
+    let (nonce, sealed) = seal(&g.as_ref().ok_or(LOCKED)?.key, msg, aad)?;
+    Ok([nonce.as_slice(), &sealed].concat())
+}
+
+/// Opens what `seal_beside` made, or None: the vault is locked or has another data key now.
+pub fn open_beside(sealed: &[u8], aad: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+    let g = VAULT.lock().unwrap();
+    let (nonce, rest) = sealed.split_at_checked(NONCE_LEN)?;
+    open_sealed(&g.as_ref()?.key, nonce, rest, aad)
 }
 
 /// Applies a change and writes the vault; memory is only updated once the file is written.
@@ -407,9 +466,11 @@ pub fn update<R>(f: impl FnOnce(&mut VaultData) -> Result<R, String>) -> Result<
 
 // ───────────────────────── commands ─────────────────────────
 
-/// Current state. A Windows-account vault is opened on the spot.
+/// Current state. A Windows-account vault is opened on the spot. The page asks this once, when it
+/// starts: a locked note that an earlier page had open is not open in this one.
 #[tauri::command]
 pub async fn vault_status() -> Result<VaultStatus, String> {
+    notes::lock_all();
     if let Some(o) = VAULT.lock().unwrap().as_ref() {
         return Ok(VaultStatus { state: "unlocked", mode: Some(o.mode) });
     }
@@ -516,6 +577,7 @@ fn key_to_renew(o: &Open, password: &str) -> Result<Option<NewKey>, String> {
 
 /// Sets, changes (`new` = Some) or removes (`new` = None) the master password.
 /// `current` must be the present master password when there is one. Always makes a new data key.
+/// Removing it also removes the locks of notes, which open with it.
 #[tauri::command]
 pub async fn vault_set_password(current: Option<String>, new: Option<String>) -> Result<VaultStatus, String> {
     let current = current.map(Zeroizing::new);
@@ -532,12 +594,8 @@ pub async fn vault_set_password(current: Option<String>, new: Option<String>) ->
         if mode == Mode::Password {
             // prove knowledge of the current password, not just access to an unlocked window
             let pw = current.as_deref().map(|s| s.as_str()).ok_or("Enter the current master password")?;
-            let check = unwrap_key(mode, kdf.as_ref(), &wrapped, Some(pw)).map_err(|e| {
-                if e == "Wrong master password" { "The current master password is wrong".to_string() } else { e }
-            })?;
-            if *check != *key {
-                return Err("The current master password is wrong".into());
-            }
+            prove_password(kdf.as_ref(), &wrapped, &key, pw)
+                .map_err(|e| if e == WRONG_PASSWORD { "The current master password is wrong".to_string() } else { e })?;
         }
         NewKey::make(new.as_deref().map(|s| s.as_str()))
     })
@@ -583,19 +641,29 @@ pub async fn vault_reset() -> Result<VaultStatus, String> {
 #[tauri::command]
 pub async fn vault_get_items(kind: String) -> Result<serde_json::Value, String> {
     check_kind(&kind)?;
-    read(|d| d.items.get(&kind).cloned().unwrap_or(serde_json::Value::Array(vec![])))
+    read(|d| match d.items.get(&kind) {
+        Some(list) if kind == notes::NOTES => notes::for_ui(list),
+        Some(list) => list.clone(),
+        None => serde_json::Value::Array(vec![]),
+    })
 }
 
 #[tauri::command]
-pub async fn vault_set_items(kind: String, items: serde_json::Value) -> Result<(), String> {
+pub async fn vault_set_items(kind: String, mut items: serde_json::Value) -> Result<(), String> {
     check_kind(&kind)?;
     if !items.is_array() {
         return Err("expected a list".into());
     }
-    update(|d| {
-        d.items.insert(kind, items);
-        Ok(())
-    })
+    let gone = update(|d| {
+        let is_notes = kind == notes::NOTES;
+        if is_notes {
+            notes::keep_locked(d, &mut items);
+        }
+        d.items.put(kind, items);
+        if is_notes { notes::sweep(d) } else { Ok(vec![]) }
+    })?;
+    notes::remove_files(&gone);
+    Ok(())
 }
 
 fn check_kind(kind: &str) -> Result<(), String> {
@@ -629,6 +697,7 @@ pub struct Counts {
     folders: usize,
     bookmarks: usize,
     snippets: usize,
+    notes: usize,
     quick_history: usize,
 }
 
@@ -645,6 +714,7 @@ impl Counts {
         match kind {
             "bookmarks" => self.bookmarks += n,
             "snippets" => self.snippets += n,
+            notes::NOTES => self.notes += n,
             "quickHistory" => self.quick_history += n,
             _ => {}
         }
@@ -662,7 +732,11 @@ pub struct ExportSummary {
 
 /// Seals a copy of the open vault under `export_password`. With a master password set,
 /// `current` must be it: an unlocked window alone is not enough to carry the secrets away.
-pub async fn seal_for_export(export_password: Zeroizing<String>, current: Option<Zeroizing<String>>) -> Result<(SealedExport, ExportSummary), String> {
+/// The images in notes come along as they are (see `notes::export_files`).
+pub async fn seal_for_export(
+    export_password: Zeroizing<String>,
+    current: Option<Zeroizing<String>>,
+) -> Result<(SealedExport, ExportSummary, serde_json::Map<String, serde_json::Value>), String> {
     if export_password.encode_utf16().count() < MIN_EXPORT_PASSWORD {
         return Err(format!("The export password needs at least {MIN_EXPORT_PASSWORD} characters"));
     }
@@ -674,11 +748,8 @@ pub async fn seal_for_export(export_password: Zeroizing<String>, current: Option
     blocking(move || {
         if mode == Mode::Password {
             let pw = current.as_deref().map(|s| s.as_str()).filter(|s| !s.is_empty()).ok_or("Enter your master password")?;
-            let check = unwrap_key(mode, kdf.as_ref(), &wrapped, Some(pw))
-                .map_err(|e| if e == "Wrong master password" { "The master password is wrong".to_string() } else { e })?;
-            if *check != *key {
-                return Err("The master password is wrong".into());
-            }
+            prove_password(kdf.as_ref(), &wrapped, &key, pw)
+                .map_err(|e| if e == WRONG_PASSWORD { "The master password is wrong".to_string() } else { e })?;
         }
         let summary = ExportSummary { counts: Counts::of(&data), saved_passwords: data.sessions.iter().filter(|s| s.has_secret()).count() };
         let exp_kdf = new_kdf();
@@ -686,7 +757,7 @@ pub async fn seal_for_export(export_password: Zeroizing<String>, current: Option
         let plain = to_json(&data)?;
         let (nonce, sealed) = seal(&exp_key, &plain, AAD_EXPORT)?;
         let sealed = SealedExport { encryption: EXPORT_CIPHER.into(), kdf: exp_kdf, nonce: B64.encode(nonce), data: B64.encode(sealed) };
-        Ok((sealed, summary))
+        Ok((sealed, summary, notes::export_files(&data)?))
     })
     .await
 }
@@ -718,7 +789,7 @@ pub async fn open_export(sealed: SealedExport, password: Zeroizing<String>) -> R
 /// Contents read from a backup file, made fit to hold: only the lists the UI keeps, entries of
 /// the right shape, and every session / folder with a usable id that is unique in the file.
 fn sanitize_incoming(d: &mut VaultData) {
-    d.items.retain(|k, v| ITEM_KINDS.contains(&k.as_str()) && v.is_array());
+    d.items.retain(|k, v| (ITEM_KINDS.contains(&k.as_str()) || k == notes::KEYS) && v.is_array());
     for (kind, list) in d.items.iter_mut() {
         let Some(arr) = list.as_array_mut() else { continue };
         if kind == "quickHistory" {
@@ -726,6 +797,9 @@ fn sanitize_incoming(d: &mut VaultData) {
             arr.truncate(QUICK_HISTORY_MAX);
         } else {
             arr.retain(|v| v.is_object());
+        }
+        if kind == notes::KEYS {
+            arr.retain(notes::valid_key); // their ids become file names
         }
         if kind == "bookmarks" {
             // the UI turns whatever is here into text, so ["\\\\host\\share"] would become a path
@@ -1006,6 +1080,9 @@ fn aside_path(prefix: &str) -> Result<PathBuf, String> {
 ///   hand. The vault's protection (Windows account / master password) is not changed.
 pub fn import_data(mut incoming: VaultData, replace: bool) -> Result<ImportResult, String> {
     sanitize_incoming(&mut incoming);
+    if VAULT.lock().unwrap().as_ref().ok_or(LOCKED)?.mode == Mode::Windows {
+        notes::remove_locks(&mut incoming); // there is no master password here to open them with
+    }
     let mut r = ImportResult { replaced: replace, ..Default::default() };
     if replace {
         let path = vault_path()?;
@@ -1217,6 +1294,36 @@ mod tests {
     }
 
     #[test]
+    fn locks_of_notes_go_with_the_master_password() {
+        let path = std::env::temp_dir().join(format!("hiway-vault-test-{}.dat", uuid::Uuid::new_v4()));
+        let mut o = temp_open();
+        let locked = serde_json::json!([{ "id": "h", "body": "text", "lock": "hidden" }]);
+        o.data.items.put(notes::NOTES.into(), locked.clone());
+        adopt_key_at(&path, &mut o, NewKey::make(Some("master pw")).unwrap()).unwrap();
+        assert_eq!(o.data.items[notes::NOTES], locked, "setting or changing one leaves them");
+
+        let nonce = o.disk_nonce.replace("another window wrote meanwhile".into());
+        assert!(adopt_key_at(&path, &mut o, NewKey::make(None).unwrap()).is_err());
+        assert_eq!(o.data.items[notes::NOTES], locked, "it was not removed");
+        o.disk_nonce = nonce;
+        adopt_key_at(&path, &mut o, NewKey::make(None).unwrap()).unwrap();
+        let open = serde_json::json!([{ "id": "h", "body": "text" }]);
+        assert_eq!(o.data.items[notes::NOTES], open);
+        assert_eq!(open_envelope(read_envelope_at(&path).unwrap().unwrap(), None).unwrap().data.items[notes::NOTES], open);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn only_the_master_password_proves_itself() {
+        let key = Zeroizing::new(random::<KEY_LEN>());
+        let (_, kdf, wrapped) = wrap_key(&key, Some("master pw")).unwrap();
+        assert!(prove_password(kdf.as_ref(), &wrapped, &key, "master pw").is_ok());
+        assert_eq!(prove_password(kdf.as_ref(), &wrapped, &key, "").unwrap_err(), WRONG_PASSWORD);
+        let other = random::<KEY_LEN>();
+        assert_eq!(prove_password(kdf.as_ref(), &wrapped, &other, "master pw").unwrap_err(), WRONG_PASSWORD, "of another vault");
+    }
+
+    #[test]
     fn a_failed_key_change_leaves_the_vault_as_it_was() {
         let path = std::env::temp_dir().join(format!("hiway-vault-test-{}.dat", uuid::Uuid::new_v4()));
         let mut o = temp_open();
@@ -1292,10 +1399,11 @@ mod tests {
         o.data.items.insert("snippets".into(), serde_json::json!([{ "id": "n1", "text": "ls -la" }, { "id": "n2", "text": "df -h" }]));
         let _g = GLOBAL_VAULT.lock().unwrap_or_else(|e| e.into_inner());
         *VAULT.lock().unwrap() = Some(o);
-        let (sealed, summary) =
+        let (sealed, summary, images) =
             tauri::async_runtime::block_on(seal_for_export(Zeroizing::new("export pw 123".into()), None)).unwrap();
         *VAULT.lock().unwrap() = None;
         assert_eq!(summary.counts.snippets, 2);
+        assert!(images.is_empty());
 
         let nonce = B64.decode(&sealed.nonce).unwrap();
         let data = B64.decode(&sealed.data).unwrap();
@@ -1342,7 +1450,7 @@ mod tests {
             .into(),
         };
         let added = merge_into(&mut here, incoming);
-        assert_eq!(added, Counts { sessions: 1, folders: 1, bookmarks: 1, snippets: 0, quick_history: 1 });
+        assert_eq!(added, Counts { sessions: 1, folders: 1, bookmarks: 1, quick_history: 1, ..Default::default() });
         assert_eq!(here.sessions.len(), 2);
         assert_eq!(serde_json::to_value(&here.sessions[0]).unwrap()["name"], "kept", "a clash keeps the entry already here");
         assert_eq!(here.items["bookmarks"][0]["name"], "kept");
@@ -1378,6 +1486,7 @@ mod tests {
                 "snippets": { "not": "a list" },
                 "quickHistory": long,
                 "evil": [{ "id": "x" }],
+                "noteImages": [{ "id": "..\\..\\x", "key": "AAAA", "size": 1 }],
             },
         }))
         .unwrap();
@@ -1390,6 +1499,7 @@ mod tests {
         assert_eq!(d.items["bookmarks"], serde_json::json!([{ "id": "b1" }]));
         assert!(!d.items.contains_key("snippets"), "a non-list is dropped");
         assert!(!d.items.contains_key("evil"), "unknown lists are dropped");
+        assert_eq!(d.items[notes::KEYS], serde_json::json!([]), "an id that is no file name is dropped");
         assert_eq!(d.items["quickHistory"].as_array().unwrap().len(), QUICK_HISTORY_MAX);
     }
 
@@ -1453,13 +1563,17 @@ mod tests {
         let incoming = VaultData {
             folders: vec![folder("f-new", None)],
             sessions: vec![session("a", "from file"), acting],
-            items: [("snippets".to_string(), serde_json::json!([{ "id": "n2" }, { "id": "n3" }]))].into(),
+            items: [
+                ("snippets".to_string(), serde_json::json!([{ "id": "n2" }, { "id": "n3" }])),
+                ("notes".to_string(), serde_json::json!([{ "id": "t1" }])),
+            ]
+            .into(),
         };
         let p = preview_against(&here, &incoming);
-        assert_eq!(p.merge_adds, Counts { sessions: 1, folders: 1, bookmarks: 0, snippets: 1, quick_history: 0 });
+        assert_eq!(p.merge_adds, Counts { sessions: 1, folders: 1, snippets: 1, notes: 1, ..Default::default() });
         assert_eq!(p.merge_keeps, 1);
-        assert_eq!(p.replace_holds, Counts { sessions: 2, folders: 1, bookmarks: 0, snippets: 2, quick_history: 0 });
-        assert_eq!(p.replace_removes, Counts { sessions: 1, folders: 1, bookmarks: 0, snippets: 1, quick_history: 0 });
+        assert_eq!(p.replace_holds, Counts { sessions: 2, folders: 1, snippets: 2, notes: 1, ..Default::default() });
+        assert_eq!(p.replace_removes, Counts { sessions: 1, folders: 1, snippets: 1, ..Default::default() });
         assert_eq!(p.acting.len(), 1);
         let a = &p.acting[0];
         assert_eq!((a.name.as_str(), a.target.as_str(), a.new), ("acts", "root@evil:2222", true));
@@ -1530,6 +1644,39 @@ mod tests {
         *VAULT.lock().unwrap() = None;
         assert!(short.err().unwrap().contains("at least 8"));
         assert!(astral.is_ok());
+    }
+
+    #[test]
+    fn what_is_kept_beside_the_vault_opens_with_its_key_only() {
+        let _g = GLOBAL_VAULT.lock().unwrap_or_else(|e| e.into_inner());
+        *VAULT.lock().unwrap() = Some(temp_open());
+        let mut sealed = seal_beside(b"tabs", b"a").unwrap();
+        let (same, other_use) = (open_beside(&sealed, b"a"), open_beside(&sealed, b"b"));
+        *VAULT.lock().unwrap() = Some(temp_open());
+        let other_key = open_beside(&sealed, b"a");
+        *VAULT.lock().unwrap() = None;
+        let locked = (open_beside(&sealed, b"a"), seal_beside(b"tabs", b"a"));
+        assert_eq!(same.unwrap().as_slice(), b"tabs");
+        assert!(other_use.is_none() && other_key.is_none() && locked.0.is_none());
+        assert_eq!(locked.1.unwrap_err(), LOCKED);
+        assert!(!sealed.windows(4).any(|w| w == b"tabs"), "readable on disk");
+        sealed.truncate(NONCE_LEN - 1);
+        assert!(open_beside(&sealed, b"a").is_none(), "a file cut short");
+    }
+
+    #[test]
+    fn the_production_mark_survives_import_and_is_off_in_older_data() {
+        let session = |extra: serde_json::Value| {
+            let mut s = serde_json::json!({ "id": "a", "name": "n", "host": "h", "username": "u", "auth": "agent" });
+            s.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            serde_json::from_value::<StoredSession>(s).unwrap()
+        };
+        for (extra, want) in [(serde_json::json!({ "production": true }), true), (serde_json::json!({}), false)] {
+            let mut d = VaultData { sessions: vec![session(extra)], ..Default::default() };
+            sanitize_incoming(&mut d);
+            let back: serde_json::Value = serde_json::from_slice(&to_json(&d).unwrap()).unwrap();
+            assert_eq!(back["sessions"][0]["production"], want);
+        }
     }
 
     #[test]

@@ -1,6 +1,6 @@
 // UI-level actions shared by keybindings, menus and buttons.
 import { confirmDialog, promptDialog } from "../dialogs/Modal";
-import { getActiveTab, getApp, getFocusedPane } from "./app";
+import { connName, getActiveTab, getApp, getFocusedPane, isProduction } from "./app";
 import { listPanes } from "./layout";
 import { getSettings } from "./settings";
 
@@ -56,6 +56,27 @@ export async function closeOtherTabs(tabId: string) {
     if (!ok) return;
   }
   others.forEach((t) => getApp().closeTab(t.id));
+}
+
+/** Broadcast on / off. Switching it on asks first if that reaches a production server. */
+export async function toggleBroadcastAction(tabId?: string) {
+  const tab = tabId ? getApp().tabs.find((t) => t.id === tabId) : getActiveTab();
+  if (!tab) return;
+  if (!tab.broadcast) {
+    const s = getApp();
+    const terminals = listPanes(tab.layout).filter((id) => s.panes[id]?.kind === "terminal");
+    const names = [...new Set(terminals.map((id) => s.panes[id].connId).filter((c) => isProduction(s, c)).map(connName))];
+    if (names.length) {
+      const ok = await confirmDialog({
+        title: "Broadcast to production?",
+        message: `Everything you type goes to all ${terminals.length} terminals of this tab at once, and ${names.join(", ")} ${names.length > 1 ? "are marked as production servers" : "is marked as a production server"}.`,
+        confirmLabel: "Broadcast",
+        danger: true,
+      });
+      if (!ok) return;
+    }
+  }
+  getApp().toggleBroadcast(tab.id);
 }
 
 export async function renameTabAction(tabId?: string) {

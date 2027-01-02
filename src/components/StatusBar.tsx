@@ -1,5 +1,5 @@
 import { cls } from "../lib/util";
-import { useApp } from "../state/app";
+import { isProduction, useApp } from "../state/app";
 import { listPanes } from "../state/layout";
 import { useSettings } from "../state/settings";
 import { showKeyHelp } from "../dialogs/KeyHelp";
@@ -9,6 +9,7 @@ export function StatusBar() {
   const tab = useApp((s) => s.tabs.find((t) => t.id === s.activeTabId));
   const pane = useApp((s) => (tab ? s.panes[tab.focusedPaneId] : undefined));
   const conn = useApp((s) => (pane ? s.connections[pane.connId] : undefined));
+  const production = useApp((s) => isProduction(s, pane?.connId));
   const size = useApp((s) => (pane ? s.termSizes[pane.id] : undefined));
   const prefix = useApp((s) => s.prefixActive);
   const nConns = useApp((s) => Object.values(s.connections).filter((c) => c.status === "connected" && !c.local).length);
@@ -19,10 +20,11 @@ export function StatusBar() {
   return (
     <footer className="statusbar">
       <span className={cls("sb-item", "sb-conn")}>
-        <span className={cls("dot", conn ? (conn.status === "connected" ? "dot--ok" : conn.status === "reconnecting" ? "dot--busy" : "dot--bad") : "dot--off")} />
+        <span className={cls("dot", conn ? (conn.status === "connected" ? "dot--ok" : conn.status === "reconnecting" ? "dot--busy" : conn.lazy ? "dot--off" : "dot--bad") : "dot--off")} />
         {conn ? conn.label : "Not connected"}
-        {conn && conn.status !== "connected" && <span className="muted"> · {conn.status === "reconnecting" ? "reconnecting" : "closed"}</span>}
+        {conn && conn.status !== "connected" && <span className="muted"> · {conn.status === "reconnecting" ? "connecting" : conn.lazy ? "not connected yet" : "closed"}</span>}
       </span>
+      {production && <span className="sb-item sb-production">PRODUCTION</span>}
       {pane?.kind === "terminal" && size && (
         <span className="sb-item mono" title="Terminal size">
           {size.cols}×{size.rows}

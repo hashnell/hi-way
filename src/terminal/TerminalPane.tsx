@@ -2,8 +2,9 @@ import { type MouseEvent as ReactMouseEvent, useEffect, useRef, useState } from 
 import type { ISearchOptions } from "@xterm/addon-search";
 import { closePaneAction } from "../state/actions";
 import { getApp, useApp } from "../state/app";
-import { openSftp, reconnect } from "../state/connect";
+import { openSftp, reconnectAction } from "../state/connect";
 import { getSettings } from "../state/settings";
+import { ConnLost } from "../components/ConnLost";
 import { showMenu } from "../state/ui";
 import {
   attach,
@@ -31,9 +32,13 @@ export function TerminalPane({ paneId, focused, visible }: { paneId: string; foc
   // re-render on session/theme change for the background colour
   useApp((s) => s.sessions);
 
+  // not before it is first seen: a tab of the last time opens its shell only then
+  const [seen, setSeen] = useState(visible);
+  if (visible && !seen) setSeen(true);
+
   useEffect(() => {
     const el = ref.current;
-    if (!el) return;
+    if (!el || !seen) return;
     attach(paneId, el);
     let raf = 0;
     const ro = new ResizeObserver(() => {
@@ -46,7 +51,7 @@ export function TerminalPane({ paneId, focused, visible }: { paneId: string; foc
       cancelAnimationFrame(raf);
       detach(paneId, el);
     };
-  }, [paneId]);
+  }, [paneId, seen]);
 
   useEffect(() => {
     if (focused && visible && !searchOpen) {
@@ -92,11 +97,17 @@ export function TerminalPane({ paneId, focused, visible }: { paneId: string; foc
       { label: "Zoom pane", shortcut: "Prefix z", onClick: () => getApp().toggleZoom() },
       pane.status === "open"
         ? { label: "Reopen shell", onClick: () => reopen(paneId) }
-        : { label: live ? "Reopen shell" : "Reconnect", onClick: () => (live ? reopen(paneId) : void reconnect(pane.connId)) },
+        : { label: live ? "Reopen shell" : "Reconnect", onClick: () => (live ? reopen(paneId) : reconnectAction(pane.connId)) },
       { label: "Close pane", shortcut: "Prefix x", danger: true, onClick: () => void closePaneAction(paneId) },
     ]);
   };
 
+  const endText =
+    pane.status === "disconnected"
+      ? pane.message ? `Disconnected — ${pane.message}` : "Not connected"
+      : pane.status === "error"
+        ? `Shell failed${pane.message ? ` — ${pane.message}` : ""}`
+        : `Session ended${pane.message ? ` (${pane.message})` : ""}`;
   const ended = pane.status === "exited" || pane.status === "disconnected" || pane.status === "error";
 
   return (
@@ -106,21 +117,15 @@ export function TerminalPane({ paneId, focused, visible }: { paneId: string; foc
       {pane.status === "opening" && <div className="term-badge">opening shell…</div>}
       {ended && (
         <div className="term-ended">
-          <span>
-            {pane.status === "disconnected"
-              ? `Disconnected${pane.message ? ` — ${pane.message}` : ""}`
-              : pane.status === "error"
-                ? `Shell failed${pane.message ? ` — ${pane.message}` : ""}`
-                : `Session ended${pane.message ? ` (${pane.message})` : ""}`}
-          </span>
-          {conn?.status === "connected" ? (
-            <button className="btn btn--sm btn--primary" onClick={() => reopen(paneId)}>
-              Reopen <kbd>R</kbd>
-            </button>
+          {conn && conn.status !== "connected" ? (
+            <ConnLost conn={conn} otherwise={endText} keys />
           ) : (
-            <button className="btn btn--sm btn--primary" disabled={conn?.status === "reconnecting"} onClick={() => void reconnect(pane.connId)}>
-              {conn?.status === "reconnecting" ? "Reconnecting…" : "Reconnect"} <kbd>Enter</kbd>
-            </button>
+            <>
+              <span>{endText}</span>
+              <button className="btn btn--sm btn--primary" onClick={() => reopen(paneId)}>
+                Reopen <kbd>R</kbd>
+              </button>
+            </>
           )}
           <button className="btn btn--sm" onClick={() => getApp().closePane(paneId)}>
             Close

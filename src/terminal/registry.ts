@@ -8,12 +8,13 @@ import { WebLinksAddon } from "@xterm/addon-web-links";
 import { type ITerminalOptions, Terminal } from "@xterm/xterm";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { localTermOpen, onTermExit, termClose, termOpen, termResize, termWrite } from "../api";
-import { confirmMultilinePaste } from "../dialogs/PasteConfirm";
+import { confirmPaste } from "../dialogs/PasteConfirm";
 import { copyText, errMsg, readClipboard, wheelStepper } from "../lib/util";
-import { getApp, sessionForConn, tabOfPane, useApp } from "../state/app";
+import { connName, getApp, isProduction, sessionForConn, tabOfPane, useApp } from "../state/app";
 import { listPanes } from "../state/layout";
 import { getSettings, useSettings } from "../state/settings";
 import { toast } from "../state/ui";
+import { Highlighter, type Words, compileWords } from "./highlight";
 import { isTerminalReply } from "./replies";
 import { getTheme } from "./themes";
 
@@ -22,6 +23,7 @@ interface Inst {
   term: Terminal;
   fit: FitAddon;
   search: SearchAddon;
+  highlighter: Highlighter;
   host: HTMLDivElement;
   opened: boolean;
   started: boolean;
@@ -100,19 +102,28 @@ export function sanitizePaste(text: string): string {
   return text.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g, "");
 }
 
-/** Pastes clipboard text into a pane: sanitized, and confirmed first if the shell would run its lines at once. */
+/**
+ * Whether `text` may go to these terminals: asks first if one is on a production server or, for
+ * the clipboard, if a shell would run its lines at once.
+ */
+async function mayPaste(targets: string[], text: string, opts: { snippet?: string; run?: boolean } = {}): Promise<boolean> {
+  const s = getApp();
+  const production = [...new Set(targets.map((id) => s.panes[id].connId).filter((c) => isProduction(s, c)).map(connName))];
+  // each shell decides for itself whether it takes a paste as a whole: with broadcast on, all count
+  const atOnce = targets.filter((id) => !insts.get(id)?.term.modes.bracketedPasteMode).length;
+  const running = opts.run ? targets.length : /[\r\n]/.test(text) ? atOnce : 0;
+  if (!production.length && !(running && getSettings().confirmMultilinePaste && opts.snippet == null)) return true;
+  return confirmPaste(text, { running, of: targets.length, production, snippet: opts.snippet });
+}
+
+/** Pastes clipboard text into a pane: sanitized, and confirmed first where it could do harm. */
 async function pasteClipboardText(paneId: string, raw: string) {
   const inst = insts.get(paneId);
   if (!inst) return;
   const text = sanitizePaste(raw);
   if (!text) return;
-  // each shell decides for itself whether it takes a paste as a whole: with broadcast on, all count
   const targets = inputTargets(paneId);
-  const running = targets.filter((id) => !insts.get(id)?.term.modes.bracketedPasteMode).length;
-  if (getSettings().confirmMultilinePaste && /[\r\n]/.test(text) && running) {
-    const ok = await confirmMultilinePaste(text, { running, of: targets.length });
-    if (!ok || inst.disposed) return;
-  }
+  if (!(await mayPaste(targets, text)) || inst.disposed) return;
   pasteEach(targets, text);
   inst.term.focus();
 }
@@ -152,6 +163,7 @@ function create(paneId: string): Inst {
     term,
     fit,
     search,
+    highlighter: new Highlighter(term),
     host,
     opened: false,
     started: false,
@@ -217,14 +229,27 @@ function create(paneId: string): Inst {
     { capture: true, passive: false },
   );
 
+  inst.highlighter.set(wordsNow());
   insts.set(paneId, inst);
   return inst;
+}
+
+// ── coloured words ──
+
+let words: { key: string; words: Words } | null = null;
+/** The word lists from the settings, compiled once for all terminals. */
+function wordsNow(): Words {
+  const { highlight, highlightRed: red, highlightYellow: yellow, highlightGreen: green } = getSettings();
+  const key = JSON.stringify(highlight && [red, yellow, green]);
+  if (words?.key !== key) words = { key, words: highlight ? compileWords({ red, yellow, green }) : null };
+  return words.words;
 }
 
 export function getInst(paneId: string): Inst | undefined {
   return insts.get(paneId);
 }
 
+/** Puts the pane's terminal into `container`, and starts its shell if the connection is there. */
 export function attach(paneId: string, container: HTMLElement) {
   const inst = insts.get(paneId) ?? create(paneId);
   if (inst.host.parentElement !== container) container.appendChild(inst.host);
@@ -233,7 +258,9 @@ export function attach(paneId: string, container: HTMLElement) {
     inst.opened = true;
   }
   fitNow(inst);
-  if (!inst.started) start(inst);
+  // a tab of the last time that is not connected yet: the reconnect starts it (see `gen` below)
+  const pane = getApp().panes[paneId];
+  if (!inst.started && pane && getApp().connections[pane.connId]?.status === "connected") start(inst);
 }
 
 export function detach(paneId: string, container: HTMLElement) {
@@ -323,6 +350,7 @@ export function dispose(paneId: string) {
     byTermId.delete(inst.termId);
     termClose(inst.termId).catch(() => {});
   }
+  inst.highlighter.dispose();
   try {
     inst.term.dispose();
   } catch {
@@ -411,16 +439,20 @@ export async function pasteInto(paneId: string) {
 
 /**
  * Pastes text into a pane as if from the clipboard (bracketed when the shell asked for it,
- * honoring broadcast mode), optionally pressing Enter afterwards. False if the shell isn't open.
+ * honoring broadcast mode), optionally pressing Enter afterwards. Asks first on a production
+ * server. "closed" if the shell isn't open.
  */
-export function pasteText(paneId: string, text: string, run = false): boolean {
-  const inst = insts.get(paneId);
-  if (!inst?.termId || getApp().panes[paneId]?.status !== "open") return false;
-  const safe = sanitizePaste(text);
-  if (safe) pasteEach(inputTargets(paneId), safe);
+export async function pasteSnippet(paneId: string, s: { name: string; body: string; run: boolean }): Promise<"pasted" | "cancelled" | "closed"> {
+  const open = () => !!insts.get(paneId)?.termId && getApp().panes[paneId]?.status === "open";
+  if (!open()) return "closed";
+  const safe = sanitizePaste(s.body);
+  const targets = inputTargets(paneId);
+  if (!(await mayPaste(targets, safe, { snippet: s.name, run: s.run }))) return "cancelled";
+  if (!open()) return "closed";
+  if (safe) pasteEach(targets, safe);
   // Enter outside the paste brackets, so the shell runs it instead of inserting a newline
-  if (run) sendInput(paneId, "\r");
-  return true;
+  if (s.run) for (const id of targets) writeTo(id, "\r");
+  return "pasted";
 }
 
 export function getSelection(paneId: string): string {
@@ -461,7 +493,7 @@ function applyOptionsAll() {
     if (t.options.fontFamily !== o.fontFamily) t.options.fontFamily = o.fontFamily;
     if (t.options.scrollback !== o.scrollback) t.options.scrollback = o.scrollback;
     if (t.options.cursorBlink !== o.cursorBlink) t.options.cursorBlink = o.cursorBlink;
-    if (t.options.theme !== o.theme) t.options.theme = o.theme;
+    if (t.options.theme !== o.theme) t.options.theme = o.theme; // draws again, and so colours words again
     fitNow(inst);
   }
 }
@@ -504,7 +536,7 @@ export function wireTerminalRegistry() {
           termClose(inst.termId).catch(() => {});
           inst.termId = null;
         }
-        inst.term.write("\r\n\x1b[33m── reconnected ──\x1b[0m\r\n");
+        if (inst.started) inst.term.write("\r\n\x1b[33m── reconnected ──\x1b[0m\r\n");
         if (inst.opened) start(inst);
         else inst.started = false;
       }
@@ -521,6 +553,7 @@ export function wireTerminalRegistry() {
       s.cursorBlink !== prev.cursorBlink
     )
       applyOptionsAll();
+    for (const inst of insts.values()) inst.highlighter.set(wordsNow());
   });
 
   window.addEventListener("beforeunload", () => {

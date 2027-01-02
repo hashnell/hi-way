@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { type KeyboardEvent, useEffect, useRef, useState } from "react";
+import { activeGroup, arrowDir, ctrlTabDir, GroupTabs, stepGroup } from "../components/GroupTabs";
 import { Icon } from "../components/Icon";
 import { type Bookmark, getBookmarks, groupBookmarks, useBookmarks } from "../state/bookmarks";
 import { type MenuItem, openModal } from "../state/ui";
@@ -11,7 +12,7 @@ export interface BookmarkContext {
   go: (b: Bookmark) => void;
 }
 
-function BookmarkForm({ initial, ctx, done }: { initial: Partial<Bookmark>; ctx?: BookmarkContext; done: (saved: boolean) => void }) {
+function BookmarkForm({ initial, ctx, done }: { initial: Partial<Bookmark>; ctx?: BookmarkContext; done: (saved: Partial<Bookmark> | null) => void }) {
   const groups = [...new Set(useBookmarks((s) => s.bookmarks).map((b) => b.group).filter(Boolean))];
   const [b, setB] = useState({ name: "", group: "", local: "", remote: "", ...initial });
   const [err, setErr] = useState<string | null>(null);
@@ -24,7 +25,7 @@ function BookmarkForm({ initial, ctx, done }: { initial: Partial<Bookmark>; ctx?
     if (!b.name.trim()) return setErr("Name required");
     if (!b.local.trim() && !b.remote.trim()) return setErr("Enter a local or a remote directory (or both)");
     getBookmarks().save(b);
-    done(true);
+    done(b);
   };
 
   const pathField = (key: "local" | "remote", label: string, current: string | undefined, placeholder: string) => (
@@ -44,11 +45,11 @@ function BookmarkForm({ initial, ctx, done }: { initial: Partial<Bookmark>; ctx?
   return (
     <Modal
       title={initial.id ? "Edit bookmark" : "New bookmark"}
-      onClose={() => done(false)}
+      onClose={() => done(null)}
       width={520}
       footer={
         <>
-          <button className="btn" onClick={() => done(false)}>
+          <button className="btn" onClick={() => done(null)}>
             Cancel
           </button>
           <button className="btn btn--primary" onClick={submit}>
@@ -87,8 +88,8 @@ function BookmarkForm({ initial, ctx, done }: { initial: Partial<Bookmark>; ctx?
   );
 }
 
-/** Opens the add / edit form. Resolves true if the bookmark was saved. */
-export function editBookmark(initial: Partial<Bookmark>, ctx?: BookmarkContext): Promise<boolean> {
+/** Opens the add / edit form. Resolves to what was saved, or null if it was cancelled. */
+export function editBookmark(initial: Partial<Bookmark>, ctx?: BookmarkContext): Promise<Partial<Bookmark> | null> {
   return new Promise((resolve) => {
     openModal(
       (close) => (
@@ -101,7 +102,7 @@ export function editBookmark(initial: Partial<Bookmark>, ctx?: BookmarkContext):
           }}
         />
       ),
-      () => resolve(false),
+      () => resolve(null),
     );
   });
 }
@@ -112,9 +113,47 @@ export function bookmarkFromCurrent(ctx: BookmarkContext): Partial<Bookmark> {
   return { name: ctx.remotePath ? last(ctx.remotePath) : last(ctx.localPath), local: ctx.localPath, remote: ctx.remotePath };
 }
 
+/** The group tab last open, for the next time the dialog opens (this run only: group names belong in the vault). */
+let lastTab = "";
+
 function BookmarkManager({ ctx, close }: { ctx?: BookmarkContext; close: () => void }) {
   const bookmarks = useBookmarks((s) => s.bookmarks);
   const { remove, move } = getBookmarks();
+  const [tab, setTab] = useState(lastTab);
+  const tabbar = useRef<HTMLDivElement>(null);
+
+  const tabs = groupBookmarks(bookmarks);
+  const active = activeGroup(tabs, tab);
+  const showTabs = tabs.length > 1 || !!active;
+  const shown = tabs.find((t) => t.group === active)?.items ?? [];
+
+  // Keeps the keyboard in the dialog: the button that had it may be gone, or was under a form.
+  // An effect, so that it runs once the tab to focus is the active one on screen.
+  const [focusReq, setFocusReq] = useState(0);
+  const focusTabs = () => setFocusReq((n) => n + 1);
+  useEffect(() => {
+    if (focusReq) tabbar.current?.querySelector<HTMLElement>(".tab--active")?.focus();
+  }, [focusReq]);
+
+  const openTab = (group: string) => {
+    lastTab = group;
+    setTab(group);
+    focusTabs();
+  };
+
+  const onKey = (e: KeyboardEvent) => {
+    const dir = ctrlTabDir(e) || arrowDir(e);
+    if (!dir) return;
+    e.preventDefault();
+    openTab(stepGroup(tabs, active, dir));
+  };
+
+  /** Add / edit, then show the tab the bookmark ended up in. */
+  const edit = async (initial: Partial<Bookmark>) => {
+    const saved = await editBookmark(initial, ctx);
+    if (saved) openTab((saved.group ?? "").trim());
+    else focusTabs();
+  };
 
   const del = async (b: Bookmark) => {
     const ok = await confirmDialog({
@@ -128,16 +167,18 @@ function BookmarkManager({ ctx, close }: { ctx?: BookmarkContext; close: () => v
       danger: true,
     });
     if (ok) remove(b.id);
+    focusTabs();
   };
 
   return (
     <Modal
       title="SFTP bookmarks"
       onClose={close}
+      onKeyDown={onKey}
       width={760}
       footer={
         <>
-          <button className="btn" style={{ marginRight: "auto" }} onClick={() => void editBookmark(ctx ? bookmarkFromCurrent(ctx) : {}, ctx)}>
+          <button className="btn" style={{ marginRight: "auto" }} onClick={() => void edit({ ...(ctx && bookmarkFromCurrent(ctx)), group: active })}>
             <Icon name="plus" size={13} /> Add…
           </button>
           <button className="btn" onClick={close}>
@@ -146,25 +187,23 @@ function BookmarkManager({ ctx, close }: { ctx?: BookmarkContext; close: () => v
         </>
       }
     >
-      <table className="table bm-table">
-        <thead>
-          <tr>
-            <th>Name</th>
-            <th>Local directory</th>
-            <th>Remote directory</th>
-            <th />
-          </tr>
-        </thead>
-        <tbody>
-          {groupBookmarks(bookmarks).map(({ group, items }) => [
-            group ? (
-              <tr key={`g:${group}`} className="bm-group">
-                <td colSpan={4}>{group}</td>
-              </tr>
-            ) : null,
-            ...items.map((b, i) => (
+      {showTabs && <GroupTabs ref={tabbar} tabs={tabs.map(({ group, items }) => ({ group, count: items.length }))} active={active} onOpen={openTab} />}
+      <div className="entry-scroll">
+        <table className="table bm-table table--compact">
+          <thead>
+            <tr>
+              <th>Name</th>
+              <th>Local directory</th>
+              <th>Remote directory</th>
+              <th />
+            </tr>
+          </thead>
+          <tbody>
+            {shown.map((b, i) => (
               <tr key={b.id} onDoubleClick={() => ctx && (ctx.go(b), close())}>
-                <td className="bm-name">{b.name}</td>
+                <td className="bm-name" title={b.name}>
+                  {b.name}
+                </td>
                 <td className="mono bm-path" title={b.local}>
                   {b.local || <span className="muted">—</span>}
                 </td>
@@ -180,10 +219,10 @@ function BookmarkManager({ ctx, close }: { ctx?: BookmarkContext; close: () => v
                   <button className="icon-btn" title="Move up" disabled={i === 0} onClick={() => move(b.id, -1)}>
                     <Icon name="up" size={13} />
                   </button>
-                  <button className="icon-btn" title="Move down" disabled={i === items.length - 1} onClick={() => move(b.id, 1)}>
+                  <button className="icon-btn" title="Move down" disabled={i === shown.length - 1} onClick={() => move(b.id, 1)}>
                     <Icon name="chevronDown" size={13} />
                   </button>
-                  <button className="icon-btn" title="Edit" onClick={() => void editBookmark(b, ctx)}>
+                  <button className="icon-btn" title="Edit" onClick={() => void edit(b)}>
                     <Icon name="edit" size={13} />
                   </button>
                   <button className="icon-btn" title="Delete" onClick={() => void del(b)}>
@@ -191,17 +230,17 @@ function BookmarkManager({ ctx, close }: { ctx?: BookmarkContext; close: () => v
                   </button>
                 </td>
               </tr>
-            )),
-          ])}
-          {!bookmarks.length && (
-            <tr>
-              <td colSpan={4} className="muted center">
-                No bookmarks yet. Browse to a folder and use “Bookmark this location”, or click Add.
-              </td>
-            </tr>
-          )}
-        </tbody>
-      </table>
+            ))}
+            {!bookmarks.length && (
+              <tr>
+                <td colSpan={4} className="muted center">
+                  No bookmarks yet. Browse to a folder and use “Bookmark this location”, or click Add.
+                </td>
+              </tr>
+            )}
+          </tbody>
+        </table>
+      </div>
     </Modal>
   );
 }

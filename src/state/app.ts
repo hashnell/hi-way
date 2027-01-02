@@ -26,6 +26,8 @@ export interface PaneState {
   status: PaneStatus;
   runStartup: boolean;
   message?: string;
+  /** SFTP: the folders shown, to come back to after a reconnect or a restart */
+  folders?: { local?: string; remote?: string };
 }
 
 export interface Tab {
@@ -52,6 +54,10 @@ export interface ConnState {
   /** set for a local shell (PowerShell, cmd…) instead of an SSH connection */
   local?: { shellId: string } | null;
   connectedAt: number;
+  /** lost, and about to be made again (state/autoReconnect.ts): which attempt is next, and when */
+  retry?: { attempt: number; at: number } | null;
+  /** from the last time Hi-Way ran; connects when its tab is first shown (state/restore.ts) */
+  lazy?: boolean;
 }
 
 interface AppState {
@@ -77,10 +83,13 @@ interface AppState {
 
   addConnection: (c: Omit<ConnState, "status" | "connectedAt">) => void;
   setConnStatus: (connId: string, status: ConnState["status"], reason?: string) => void;
+  setRetry: (connId: string, retry: ConnState["retry"]) => void;
   removeConnection: (connId: string) => void;
   /** re-points all panes from one connection to another (after reconnect) */
   migrateConnection: (oldId: string, newId: string) => void;
 
+  /** puts back the tabs of the last time, before any that are open already */
+  restoreTabs: (r: { tabs: Tab[]; panes: Record<string, PaneState>; connections: ConnState[]; activeTabId: string }) => void;
   openTab: (opts: { connId: string; kind?: PaneKind; title?: string; sessionId?: string | null; runStartup?: boolean }) => string;
   splitFocused: (dir: SplitDir, kind?: PaneKind, paneId?: string) => string | null;
   closePane: (paneId: string) => void;
@@ -98,6 +107,7 @@ interface AppState {
   cycleTab: (delta: number) => void;
   selectTabIndex: (i: number) => void;
   setPaneStatus: (paneId: string, status: PaneStatus, message?: string) => void;
+  setPaneFolder: (paneId: string, side: "local" | "remote", path: string) => void;
   setTermSize: (paneId: string, cols: number, rows: number) => void;
   setSearchOpen: (paneId: string, open: boolean) => void;
   setPrefix: (on: boolean) => void;
@@ -169,7 +179,13 @@ export const useApp = create<AppState>((set, get) => {
             if (p.connId === connId) panes[p.id] = { ...p, status: "disconnected", message: reason };
           }
         }
-        return { connections: { ...s.connections, [connId]: { ...c, status, reason } }, panes };
+        return { connections: { ...s.connections, [connId]: { ...c, status, reason, lazy: undefined } }, panes };
+      }),
+    setRetry: (connId, retry) =>
+      set((s) => {
+        const c = s.connections[connId];
+        // no change, no notice: reconnect() calls this while state/restore.ts is listening for tabs to connect
+        return c && (c.retry ?? null) !== (retry ?? null) ? { connections: { ...s.connections, [connId]: { ...c, retry } } } : s;
       }),
     removeConnection: (connId) =>
       set((s) => {
@@ -189,6 +205,14 @@ export const useApp = create<AppState>((set, get) => {
         delete connections[oldId];
         return { panes, connections };
       }),
+
+    restoreTabs: (r) =>
+      set((s) => ({
+        connections: { ...s.connections, ...Object.fromEntries(r.connections.map((c) => [c.connId, c])) },
+        panes: { ...s.panes, ...r.panes },
+        tabs: [...r.tabs, ...s.tabs],
+        activeTabId: s.activeTabId ?? r.activeTabId,
+      })),
 
     openTab: ({ connId, kind = "terminal", title, sessionId, runStartup = true }) => {
       const s = get();
@@ -364,6 +388,13 @@ export const useApp = create<AppState>((set, get) => {
         return { panes: { ...s.panes, [paneId]: { ...p, status, message } } };
       }),
 
+    setPaneFolder: (paneId, side, path) =>
+      set((s) => {
+        const p = s.panes[paneId];
+        if (!p || p.folders?.[side] === path) return s;
+        return { panes: { ...s.panes, [paneId]: { ...p, folders: { ...p.folders, [side]: path } } } };
+      }),
+
     setTermSize: (paneId, cols, rows) =>
       set((s) => {
         const cur = s.termSizes[paneId];
@@ -392,6 +423,22 @@ export function getFocusedPane(): PaneState | null {
 
 export function tabOfPane(paneId: string): Tab | null {
   return getApp().tabs.find((t) => listPanes(t.layout).includes(paneId)) ?? null;
+}
+
+/** What to call a connection: its session's name, or user@host. */
+export const connName = (connId: string) => sessionForConn(connId)?.name || (getApp().connections[connId]?.label ?? "server");
+
+/**
+ * Whether a connection goes to a server marked as production. A quick connect has no mark of its
+ * own: there it counts if any saved session with the same host and port has one.
+ */
+export function isProduction(s: Pick<AppState, "connections" | "sessions">, connId: string | undefined): boolean {
+  const c = connId ? s.connections[connId] : undefined;
+  if (!c || c.local) return false;
+  const saved = c.sessionId ? s.sessions.find((x) => x.id === c.sessionId) : undefined;
+  if (saved || !c.profile) return !!saved?.production;
+  const host = c.profile.host.toLowerCase();
+  return s.sessions.some((x) => x.production && x.host.toLowerCase() === host && x.port === c.profile!.port);
 }
 
 export function sessionForConn(connId: string): SessionProfile | null {

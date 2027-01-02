@@ -4,8 +4,9 @@ import { openSessionEditor } from "../dialogs/SessionEditor";
 import { openForwardManager } from "../dialogs/ForwardManager";
 import { beginDrag, useDropTarget } from "../lib/dnd";
 import { cls } from "../lib/util";
+import { NotesPanel } from "../notes/NotesPanel";
 import { type ConnState, getApp, useApp } from "../state/app";
-import { connectAndOpen, disconnect, duplicateTab, forgetConnection, openSftp, reconnect } from "../state/connect";
+import { connectAndOpen, disconnect, duplicateTab, forgetConnection, openSftp, reconnectAction } from "../state/connect";
 import {
   deleteFolder,
   deleteSession,
@@ -250,6 +251,7 @@ export function Sidebar() {
         )}
       </div>
       <ConnectionsList />
+      <NotesPanel />
     </aside>
   );
 }
@@ -337,6 +339,11 @@ function SessionRow(props: { session: SessionProfile; depth: number; selected: b
     >
       <span className="color-dot" style={{ background: s.colorTag || "transparent", borderColor: s.colorTag || "var(--border-strong)" }} />
       <span className="tree-label">{s.name || s.host || "(unnamed)"}</span>
+      {s.production && (
+        <span className="badge badge--danger" title="Production server: asks before pasting or broadcasting">
+          PROD
+        </span>
+      )}
       {connected && <span className="dot dot--ok" title="Connected" />}
       <span className="tree-host">{s.host}</span>
     </div>
@@ -365,7 +372,7 @@ function ConnectionsList() {
             key={c.connId}
             className="conn-row"
             title={c.reason ? `${c.label} — ${c.reason}` : c.label}
-            onDoubleClick={() => (c.status === "connected" ? duplicateTab(c.connId) : void reconnect(c.connId))}
+            onDoubleClick={() => (c.status === "connected" ? duplicateTab(c.connId) : reconnectAction(c.connId))}
             onContextMenu={(e) =>
               showMenu(e, [
                 { label: "New terminal tab", disabled: c.status !== "connected", onClick: () => duplicateTab(c.connId) },
@@ -377,12 +384,12 @@ function ConnectionsList() {
                 { separator: true },
                 c.status === "connected"
                   ? { label: "Disconnect", danger: true, onClick: () => void disconnect(c.connId) }
-                  : { label: "Reconnect", onClick: () => void reconnect(c.connId) },
+                  : { label: "Reconnect", onClick: () => reconnectAction(c.connId) },
                 { label: "Close & forget", danger: true, onClick: () => void forgetConnection(c.connId) },
               ])
             }
           >
-            <span className={cls("dot", c.status === "connected" ? "dot--ok" : c.status === "reconnecting" ? "dot--busy" : "dot--bad")} />
+            <span className={cls("dot", c.status === "connected" ? "dot--ok" : c.status === "reconnecting" ? "dot--busy" : c.lazy ? "dot--off" : "dot--bad")} />
             <span className="tree-label">{c.label}</span>
             <span className="tree-count" title="Open panes">
               {paneCount(c)}
@@ -392,7 +399,7 @@ function ConnectionsList() {
                 <Icon name="unplug" size={13} />
               </button>
             ) : (
-              <button className="icon-btn" title="Reconnect" onClick={() => void reconnect(c.connId)}>
+              <button className="icon-btn" title="Reconnect" onClick={() => reconnectAction(c.connId)}>
                 <Icon name="plug" size={13} />
               </button>
             )}

@@ -46,6 +46,8 @@ export interface SessionProfile {
   startupCommand?: string | null;
   forwards: ForwardSpec[];
   colorTag?: string | null;
+  /** a production server: framed in red, and pasting or broadcasting into it asks first */
+  production?: boolean;
   term?: TermOptions;
   /** whether a password / passphrase is saved — secrets themselves never leave the backend */
   savePassword: boolean;
@@ -114,6 +116,8 @@ export interface ActiveForward {
 
 /** Error strings starting with this prefix mean: ask the user for a password/passphrase and retry. */
 export const AUTH_REQUIRED = "AUTH_REQUIRED:";
+/** error prefix: the server could not be reached at all, so trying again can help */
+export const UNREACHABLE = "UNREACHABLE:";
 
 // ───────────────────────── Vault (encrypted storage) ─────────────────────────
 
@@ -126,7 +130,7 @@ export interface VaultStatus {
 }
 
 /** Lists the UI keeps in the vault. */
-export type VaultItemKind = "bookmarks" | "snippets" | "quickHistory";
+export type VaultItemKind = "bookmarks" | "snippets" | "notes" | "quickHistory";
 
 /** Current state; a Windows-account vault is opened on the spot. */
 export const vaultStatus = () => invoke<VaultStatus>("vault_status");
@@ -144,6 +148,20 @@ export const vaultOlderCopies = () => invoke<string[]>("vault_older_copies");
 export const vaultReset = () => invoke<VaultStatus>("vault_reset");
 export const vaultGetItems = (kind: VaultItemKind) => invoke<unknown[]>("vault_get_items", { kind });
 export const vaultSetItems = (kind: VaultItemKind, items: unknown[]) => invoke<void>("vault_set_items", { kind, items });
+
+// ───────────────────────── Notes ─────────────────────────
+
+// The notes are a vault list; their images are encrypted files of their own.
+
+/** Opens a locked note with the master password. Resolves to all of it; changes to it are taken until `noteLock`. */
+export const noteUnlock = (id: string, password: string) => invoke<unknown>("note_unlock", { id, password });
+/** The note is closed: its lock, if it has one, is in force again. */
+export const noteLock = (id: string) => invoke<void>("note_lock", { id });
+/** Stores an image (PNG, JPEG, GIF or WebP; 10 MB at most). Resolves to its id, for a note's `images`. */
+export const noteImageAdd = (bytes: Uint8Array) => invoke<string>("note_image_add", bytes);
+export const noteImageGet = (id: string) => invoke<ArrayBuffer>("note_image_get", { id });
+/** A Windows notification that a reminder is due. It does not say which. */
+export const noteReminderNotify = () => invoke<void>("note_reminder_notify");
 
 // ───────────────────────── Backup files (JSON) ─────────────────────────
 
@@ -166,6 +184,7 @@ export interface VaultCounts {
   folders: number;
   bookmarks: number;
   snippets: number;
+  notes: number;
   quickHistory: number;
 }
 
@@ -266,6 +285,8 @@ export const sshConnect = (req: ConnectRequest) => invoke<ConnInfo>("ssh_connect
 export const sshDisconnect = (connId: string) => invoke<void>("ssh_disconnect", { connId });
 
 export const connList = () => invoke<ConnInfo[]>("conn_list");
+/** Asks the server for a sign of life; a connection that gives none is closed (`conn-closed`). */
+export const connCheck = (connId: string) => invoke<void>("conn_check", { connId });
 
 export const sshHostkeyRespond = (requestId: string, accept: boolean, remember: boolean) =>
   invoke<void>("ssh_hostkey_respond", { requestId, accept, remember });
@@ -328,6 +349,9 @@ export const sftpOpen = (connId: string) => invoke<string>("sftp_open", { connId
 export const sftpClose = (sftpId: string) => invoke<void>("sftp_close", { sftpId });
 export const sftpHome = (sftpId: string) => invoke<string>("sftp_home", { sftpId });
 export const sftpList = (sftpId: string, path: string) => invoke<FileEntry[]>("sftp_list", { sftpId, path });
+/** Makes an empty file; fails if something has that name. */
+export const sftpCreateFile = (sftpId: string, path: string) => invoke<void>("sftp_create_file", { sftpId, path });
+
 export const sftpMkdir = (sftpId: string, path: string) => invoke<void>("sftp_mkdir", { sftpId, path });
 export const sftpRemove = (sftpId: string, path: string, recursive: boolean) =>
   invoke<void>("sftp_remove", { sftpId, path, recursive });
@@ -439,6 +463,14 @@ export const sftpUpload = (
   return invoke<void>("sftp_upload", { sftpId, localPath, remotePath, overwrite, inPlace, transferId, onProgress: ch });
 };
 
+/** Packs things from one folder into a new archive there; `name` ends in .tar.gz or .zip. */
+export const sftpCompress = (sftpId: string, dir: string, names: string[], name: string, opId: string) =>
+  invoke<{ path: string; changed: boolean }>("sftp_compress", { sftpId, dir, names, name, opId });
+
+/** Extracts an archive into its own folder (`here`) or into a new one named after it. Replaces nothing. */
+export const sftpExtract = (sftpId: string, path: string, here: boolean, opId: string) =>
+  invoke<{ path: string; clashes: number }>("sftp_extract", { sftpId, path, here, opId });
+
 export const transferCancel = (transferId: string) => invoke<void>("transfer_cancel", { transferId });
 
 // Local filesystem (for the dual-pane browser)
@@ -446,6 +478,9 @@ export const localHome = () => invoke<string>("local_home");
 export const localDrives = () => invoke<string[]>("local_drives");
 export const localList = (path: string) => invoke<FileEntry[]>("local_list", { path });
 /** Creates a local directory (parents included). */
+/** Makes an empty file; fails if something has that name. */
+export const localCreateFile = (path: string) => invoke<void>("local_create_file", { path });
+
 export const localMkdir = (path: string) => invoke<void>("local_mkdir", { path });
 /** Renames/moves a local entry; rejects if the target exists. */
 export const localRename = (from: string, to: string) => invoke<void>("local_rename", { from, to });
@@ -470,8 +505,40 @@ export const editTempLeftovers = () => invoke<EditLeftover[]>("edit_temp_leftove
 export const editTempDiscard = (path: string) => invoke<void>("edit_temp_discard", { path });
 /** Last-modified time (ms) of a local file, or null if it is gone. */
 export const localMtime = (path: string) => invoke<number | null>("local_mtime", { path });
-/** Opens a local file in Notepad (Windows) / the default text editor. */
-export const openInEditor = (path: string) => invoke<void>("open_in_editor", { path });
+/** Opens a local file in the program at `editor`, or in Notepad if it is null. */
+export const openInEditor = (path: string, editor: string | null) => invoke<void>("open_in_editor", { path, editor });
+
+/** Full paths of the editors found on this PC, besides Notepad. */
+export const editorsList = () => invoke<string[]>("editors_list");
+
+// ── known_hosts ──
+
+export interface KnownHostEntry {
+  id: string;
+  /** names as written in the file; empty if they are hashed */
+  hosts: string[];
+  hashed: boolean;
+  marker: "@revoked" | "@cert-authority" | null;
+  keyType: string | null;
+  fingerprint: string | null;
+  /** names of the saved sessions with this server */
+  sessions: string[];
+}
+export const knownHostsList = () => invoke<KnownHostEntry[]>("known_hosts_list");
+export const knownHostsRemove = (ids: string[]) => invoke<number>("known_hosts_remove", { ids });
+
+// ── the tabs to reopen, updates ──
+
+/** What `tabsSave` stored last; null also if another Hi-Way window has those tabs. */
+export const tabsLoad = () => invoke<string | null>("tabs_load");
+export const tabsSave = (tabs: string | null) => invoke<void>("tabs_save", { tabs });
+
+export interface UpdateInfo {
+  current: string;
+  latest: string;
+  newer: boolean;
+}
+export const updateCheck = () => invoke<UpdateInfo>("update_check");
 
 /** Permanently deletes one local file or folder tree (no Recycle Bin). */
 export const localDeletePermanent = (path: string) => invoke<void>("local_delete_permanent", { path });

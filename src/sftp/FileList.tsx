@@ -1,4 +1,4 @@
-import { type KeyboardEvent, type MouseEvent, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
+import { type ClipboardEvent, type KeyboardEvent, type MouseEvent, type PointerEvent, type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import type { FileEntry } from "../api";
 import { Icon } from "../components/Icon";
 import { type DragPayload, beginDrag, useDropTarget } from "../lib/dnd";
@@ -6,6 +6,7 @@ import { cls, formatBytes, formatMtime } from "../lib/util";
 import { type MenuItem, anyModalOpen, showMenu } from "../state/ui";
 import { crumbs, displayName } from "./paths";
 import type { Browser } from "./useBrowser";
+import { onScrollbar, useMarquee } from "./useMarquee";
 
 export type Side = "local" | "remote";
 type SortKey = "name" | "size" | "mtime" | "permissions" | "owner" | "group";
@@ -14,6 +15,12 @@ export interface FilesDragData {
   paneId: string;
   side: Side;
   entries: FileEntry[];
+}
+
+/** What dragging a row does. By its icon or name, or anywhere on a selected row: drags the files.
+ * From the rest of the row, or with Shift: a selection box (useMarquee). */
+function dragsFiles(ev: PointerEvent, selected: boolean) {
+  return !ev.shiftKey && (selected || !!(ev.target as HTMLElement).closest(".ic-dir, .ic-file, .fl-name, .fl-link"));
 }
 
 export interface FileListProps {
@@ -30,6 +37,7 @@ export interface FileListProps {
   onDelete?: (sel: FileEntry[]) => void;
   onRename?: (e: FileEntry) => void;
   onMkdir?: () => void;
+  onNewFile?: () => void;
   transferLabel: string;
   onTransfer: (sel: FileEntry[]) => void;
   /** transfer to the other side, then delete the originals (F6) */
@@ -102,6 +110,7 @@ export function FileList(p: FileListProps) {
       if (up != null) child = c;
     }
     const hit = child != null ? browser.entries.find((r) => r.path === child) : undefined;
+    marquee.stop();
     setSelected(new Set());
     setCursor(hit?.path ?? null);
     setAnchor(hit?.path ?? null);
@@ -127,6 +136,19 @@ export function FileList(p: FileListProps) {
   // only rows on screen count: while another folder loads (list blanked) a selection from the
   // folder before must not reach Delete / F5 / F6 or the status line
   const selRows = useMemo(() => rows.filter((r) => selected.has(r.path)), [rows, selected]);
+
+  const marquee = useMarquee({
+    list: listRef,
+    rows,
+    selected,
+    cursor,
+    anchor,
+    onSelect: (sel, cur, from) => {
+      setSelected(sel);
+      if (cur) setCursor(cur);
+      if (from) setAnchor(from);
+    },
+  });
 
   const open = (e: FileEntry) => {
     if (e.isDir) void browser.navigate(e.path);
@@ -304,7 +326,7 @@ export function FileList(p: FileListProps) {
     }
   };
 
-  // ── path bar: click it (or Ctrl+L), paste a path, Enter ──
+  // ── path bar: click it (or Ctrl+L), then paste a path, or type one and press Enter ──
   const editStarted = useRef(0);
   const startEdit = () => {
     editStarted.current = Date.now();
@@ -315,11 +337,21 @@ export function FileList(p: FileListProps) {
     setEditing(false);
     listRef.current?.focus({ preventScroll: true });
   };
-  const goTyped = () => {
+  const goTyped = (text = pathInput) => {
     endEdit();
     // Explorer's "Copy as path" puts the path in quotes
-    const to = pathInput.trim().replace(/^"(.*)"$/, "$1").trim();
+    const to = text.trim().replace(/^"(.*)"$/, "$1").trim();
     if (to) void browser.navigate(to);
+  };
+  /** A pasted path opens right away. A piece pasted into a path being typed (or several lines)
+   * is left in the field, to finish and confirm with Enter. */
+  const onPathPaste = (e: ClipboardEvent<HTMLInputElement>) => {
+    const text = e.clipboardData.getData("text/plain").trim();
+    const { selectionStart, selectionEnd, value } = e.currentTarget;
+    const replacesAll = selectionStart === 0 && selectionEnd === value.length;
+    if (!text || /[\r\n]/.test(text) || !replacesAll) return;
+    e.preventDefault();
+    goTyped(text);
   };
 
   const { dropProps, isOver } = useDropTarget({
@@ -352,6 +384,11 @@ export function FileList(p: FileListProps) {
         if (ev.ctrlKey && !ev.shiftKey && !ev.altKey && !ev.metaKey && ev.code === "KeyR") {
           ev.preventDefault();
           void browser.refresh();
+        }
+        // F7: new folder, like WinSCP (always claimed: in a webview F7 is caret browsing); with Shift: new file
+        if (ev.key === "F7" && !ev.ctrlKey && !ev.altKey && !ev.metaKey) {
+          ev.preventDefault();
+          if (browser.path && !ev.repeat) (ev.shiftKey ? p.onNewFile : p.onMkdir)?.();
         }
         // like a browser: Alt+Up the parent folder, Alt+Left / Alt+Right back / forward
         if (ev.altKey && !ev.ctrlKey && !ev.shiftKey && !ev.metaKey) {
@@ -404,7 +441,7 @@ export function FileList(p: FileListProps) {
           <Icon name="refresh" size={14} />
         </button>
         {p.onMkdir && (
-          <button className="icon-btn" title="New folder" onClick={p.onMkdir} disabled={!browser.path}>
+          <button className="icon-btn" title="New folder (F7)" onClick={p.onMkdir} disabled={!browser.path}>
             <Icon name="folderPlus" size={14} />
           </button>
         )}
@@ -425,7 +462,7 @@ export function FileList(p: FileListProps) {
         onMouseDown={(e) => {
           if (editing && e.target === e.currentTarget) e.preventDefault();
         }}
-        title={editing ? undefined : "Click (or Ctrl+L) to type or paste a path"}
+        title={editing ? undefined : "Click (or Ctrl+L), then paste a path to go there, or type one and press Enter"}
       >
         {editing ? (
           <input
@@ -433,6 +470,7 @@ export function FileList(p: FileListProps) {
             autoFocus
             value={pathInput}
             onChange={(e) => setPathInput(e.target.value)}
+            onPaste={onPathPaste}
             // all selected, so a paste replaces the path
             onFocus={(e) => e.target.select()}
             // the second click of a double-click must not undo that selection
@@ -496,9 +534,16 @@ export function FileList(p: FileListProps) {
         onKeyDown={onKeyDown}
         onContextMenu={(e) => contextRow(e, null)}
         onMouseDown={(e) => {
-          if (e.target === e.currentTarget) setSelected(new Set());
+          if (e.target === e.currentTarget && !onScrollbar(e, e.currentTarget)) setSelected(new Set());
+        }}
+        onPointerDown={(e) => {
+          const t = e.target as HTMLElement;
+          const row = t.closest<HTMLElement>("[data-path]");
+          if (t.closest("button") || (row && dragsFiles(e, selected.has(row.dataset.path!)))) return;
+          marquee.begin(e);
         }}
       >
+        <div ref={marquee.box} className="fl-marquee" />
         {browser.error && (
           <div className="fl-error">
             <span>{browser.error}</span>
@@ -568,7 +613,8 @@ function Row(props: {
       onClick={props.onClick}
       onDoubleClick={props.onDoubleClick}
       onContextMenu={props.onContextMenu}
-      onPointerDown={(ev) =>
+      onPointerDown={(ev) => {
+        if (!dragsFiles(ev, props.selected)) return;
         beginDrag(ev, () => {
           const entries = props.dragEntries();
           return {
@@ -576,8 +622,8 @@ function Row(props: {
             data: { paneId: props.paneId, side: props.side, entries } satisfies FilesDragData,
             label: entries.length === 1 ? entries[0].name : `${entries.length} items`,
           };
-        })
-      }
+        });
+      }}
     >
       <div className="fl-c-name" title={displayName(e.name)}>
         <Icon name={e.isDir ? "folder" : "file"} size={14} className={e.isDir ? "ic-dir" : "ic-file"} />

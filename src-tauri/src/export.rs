@@ -2,9 +2,10 @@
 //!
 //! * "basic":    the app's settings (theme, fonts, behaviour…). Nothing secret, stored as is.
 //! * "advanced": the settings plus the whole vault — sessions with their saved passwords,
-//!   folders, bookmarks, snippets, quick-connect history. The vault part is encrypted under an
-//!   export password (Argon2id + XChaCha20-Poly1305, see vault::seal_for_export); only counts of
-//!   what it holds are readable without it.
+//!   folders, bookmarks, snippets, notes, quick-connect history. The vault part is encrypted under
+//!   an export password (Argon2id + XChaCha20-Poly1305, see vault::seal_for_export); only counts of
+//!   what it holds are readable without it. Images in notes are added as they are on disk: each
+//!   encrypted under a key of its own, which is in the vault part.
 //!
 //! The save / open dialogs are shown from here, not from the page: the webview never names the
 //! file a backup (credentials included) is written to or read from, so script running in it
@@ -16,14 +17,14 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use tauri::{AppHandle, WebviewWindow};
 use tauri_plugin_dialog::{DialogExt, FilePath};
 use zeroize::Zeroizing;
 
-use crate::vault;
+use crate::{notes, vault};
 
 const FORMAT: &str = "hi-way-export";
 const VERSION: u32 = 1;
@@ -113,16 +114,15 @@ fn check_target(path: &Path) -> Result<(), String> {
 /// Writes next to the target first, then renames: an interrupted export never leaves half a file.
 fn write_json(path: &Path, doc: &Value) -> Result<(), String> {
     check_target(path)?;
-    let text = serde_json::to_string_pretty(doc).map_err(|e| e.to_string())?;
     let name = path.file_name().ok_or("no file chosen")?.to_string_lossy().into_owned();
     // a new file of our own (create_new): never an existing file or a link someone placed there
     let tmp = path.with_file_name(format!("{name}.{}.tmp", &uuid::Uuid::new_v4().simple().to_string()[..8]));
     let write = || -> std::io::Result<()> {
         use std::io::Write;
-        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
-        f.write_all(text.as_bytes())?;
+        let mut f = std::io::BufWriter::new(std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?);
+        serde_json::to_writer_pretty(&mut f, doc)?;
         f.write_all(b"\n")?;
-        f.sync_all()
+        f.into_inner()?.sync_all()
     };
     if let Err(e) = write() {
         let _ = std::fs::remove_file(&tmp);
@@ -166,7 +166,7 @@ pub async fn export_advanced(
 ) -> Result<Option<String>, String> {
     check_settings(&settings)?;
     check_exported_at(&exported_at)?;
-    let (sealed, summary) = vault::seal_for_export(Zeroizing::new(password), current.map(Zeroizing::new)).await?;
+    let (sealed, summary, images) = vault::seal_for_export(Zeroizing::new(password), current.map(Zeroizing::new)).await?;
     let Some(path) = ask_save_path(&window, "Export all data", default_file_name("backup", &exported_at)).await? else {
         return Ok(None);
     };
@@ -174,6 +174,9 @@ pub async fn export_advanced(
     doc.insert("settings".into(), settings);
     doc.insert("contains".into(), serde_json::to_value(summary).map_err(|e| e.to_string())?);
     doc.insert("vault".into(), serde_json::to_value(sealed).map_err(|e| e.to_string())?);
+    if !images.is_empty() {
+        doc.insert("images".into(), Value::Object(images));
+    }
     write_json(&path, &Value::Object(doc))?;
     Ok(Some(path.display().to_string()))
 }
@@ -181,7 +184,8 @@ pub async fn export_advanced(
 // ───────────────────────── import ─────────────────────────
 
 /// Far larger than any real backup; keeps a wrongly picked file from being read into memory.
-const MAX_IMPORT_BYTES: u64 = 64 * 1024 * 1024;
+/// Images come on top (in base64): whatever was exported can be imported again.
+const MAX_IMPORT_BYTES: u64 = 64 * 1024 * 1024 + notes::MAX_TOTAL / 3 * 4;
 /// Imports in progress (one per open import dialog); the oldest is dropped beyond this.
 const MAX_PENDING: usize = 4;
 
@@ -232,6 +236,8 @@ pub struct ImportInfo {
 struct Pending {
     sealed: vault::SealedExport,
     data: Option<vault::VaultData>,
+    /// the images in notes, still sealed (shared: they may be many megabytes)
+    images: Arc<Map<String, Value>>,
     seq: u64,
 }
 
@@ -243,7 +249,7 @@ fn with_pending<R>(f: impl FnOnce(&mut HashMap<String, Pending>) -> R) -> R {
     f(g.get_or_insert_with(HashMap::new))
 }
 
-fn remember(sealed: vault::SealedExport) -> String {
+fn remember(sealed: vault::SealedExport, images: Map<String, Value>) -> String {
     let token = uuid::Uuid::new_v4().to_string();
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     with_pending(|m| {
@@ -251,7 +257,7 @@ fn remember(sealed: vault::SealedExport) -> String {
             let Some(oldest) = m.iter().min_by_key(|(_, p)| p.seq).map(|(k, _)| k.clone()) else { break };
             m.remove(&oldest);
         }
-        m.insert(token.clone(), Pending { sealed, data: None, seq });
+        m.insert(token.clone(), Pending { sealed, data: None, images: Arc::new(images), seq });
     });
     token
 }
@@ -272,10 +278,14 @@ fn info_from(mut doc: serde_json::Map<String, Value>, file_name: String) -> Resu
     let app_version = doc.get("app").and_then(|a| a.get("version")).and_then(|v| v.as_str()).map(|s| s.chars().take(32).collect());
     let settings = doc.get("settings").filter(|v| v.is_object()).cloned();
     let contains = doc.get("contains").filter(|v| v.is_object()).cloned();
+    let images = match doc.remove("images") {
+        Some(Value::Object(m)) => m,
+        _ => Map::new(),
+    };
     let token = match doc.remove("vault") {
         Some(v @ Value::Object(_)) => {
             let sealed: vault::SealedExport = serde_json::from_value(v).map_err(|e| format!("the backup's vault part is damaged: {e}"))?;
-            Some(remember(sealed))
+            Some(remember(sealed, images))
         }
         Some(_) => return Err("the backup's vault part is damaged".into()),
         None => None,
@@ -309,10 +319,14 @@ pub async fn import_unlock(token: String, password: String) -> Result<vault::Imp
 /// Merges the unlocked contents into (or, with `replace`, puts them in place of) the open vault.
 #[tauri::command]
 pub async fn import_apply(token: String, replace: bool) -> Result<vault::ImportResult, String> {
-    let data = with_pending(|m| m.get(&token).map(|p| p.data.clone()))
-        .ok_or(EXPIRED)?
-        .ok_or("Enter the export password first")?;
-    let r = tauri::async_runtime::spawn_blocking(move || vault::import_data(data, replace)).await.map_err(|e| e.to_string())??;
+    let (data, images) = with_pending(|m| m.get(&token).map(|p| (p.data.clone(), p.images.clone()))).ok_or(EXPIRED)?;
+    let data = data.ok_or("Enter the export password first")?;
+    let r = vault::blocking(move || {
+        // the images first: the vault never holds notes whose images are yet to come
+        let written = notes::import_files(&data, &images, replace)?;
+        vault::import_data(data, replace).inspect_err(|_| notes::remove_files(&written))
+    })
+    .await?;
     with_pending(|m| m.remove(&token));
     Ok(r)
 }
@@ -393,7 +407,7 @@ mod tests {
             }))
             .unwrap()
         };
-        let tokens: Vec<String> = (0..MAX_PENDING + 2).map(|_| remember(sealed())).collect();
+        let tokens: Vec<String> = (0..MAX_PENDING + 2).map(|_| remember(sealed(), Map::new())).collect();
         with_pending(|m| {
             assert!(m.len() <= MAX_PENDING);
             assert!(m.contains_key(tokens.last().unwrap()), "the newest import is kept");

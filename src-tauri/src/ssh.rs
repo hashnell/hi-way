@@ -30,6 +30,9 @@ use crate::store::{self, Secret, SessionProfile};
 /// Error prefix telling the UI to prompt for a secret and retry.
 /// Full format: "AUTH_REQUIRED:password:<message>" or "AUTH_REQUIRED:passphrase:<message>".
 pub const AUTH_REQUIRED: &str = "AUTH_REQUIRED:";
+/// Error prefix: the server could not be reached, or the line broke before the log-in. Only then
+/// does the UI try again by itself: repeating a refused log-in gets people locked out (fail2ban).
+pub const UNREACHABLE: &str = "UNREACHABLE:";
 
 // ───────────────────────── russh handler ─────────────────────────
 
@@ -346,11 +349,30 @@ async fn within<T>(limit: Duration, asking: &watch::Sender<bool>, attempt: impl 
 }
 
 fn conn_err(e: anyhow::Error) -> String {
+    use russh::Error as E;
     let s = format!("{e:#}");
-    if s.contains("UnknownKey") || s.to_lowercase().contains("unknown key") {
-        "Host key was rejected".into()
-    } else {
-        s
+    match e.downcast_ref::<E>() {
+        Some(E::UnknownKey) => "Host key was rejected".into(),
+        Some(
+            E::IO(_)
+            | E::HUP
+            | E::Disconnect
+            | E::ConnectionTimeout
+            | E::KeepaliveTimeout
+            | E::InactivityTimeout
+            | E::Elapsed(_)
+            | E::SendError
+            | E::RecvError,
+        ) => format!("{UNREACHABLE}{s}"),
+        _ => s,
+    }
+}
+
+/// Says where an error came from; `UNREACHABLE` stays in front.
+fn in_context(context: &str, e: &str) -> String {
+    match e.strip_prefix(UNREACHABLE) {
+        Some(e) => format!("{UNREACHABLE}{context}: {e}"),
+        None => format!("{context}: {e}"),
     }
 }
 
@@ -393,18 +415,18 @@ fn establish<'a>(
                             jp.name
                         )
                     } else {
-                        format!("jump host '{}': {e}", jp.name)
+                        in_context(&format!("jump host '{}'", jp.name), &e)
                     }
                 })?;
             let ch = jconn
                 .handle
                 .channel_open_direct_tcpip(profile.host.clone(), profile.port as u32, "127.0.0.1", 0)
                 .await
-                .map_err(|e| format!("jump host could not reach {}:{}: {e}", profile.host, profile.port))?;
+                .map_err(|e| format!("{UNREACHABLE}jump host could not reach {}:{}: {e}", profile.host, profile.port))?;
             let cfg = config(&profile.host, profile.port);
             let h = within(CONNECT_TIMEOUT, &asking, client::connect_stream(cfg, ch.into_stream(), handler))
                 .await
-                .ok_or_else(|| format!("SSH handshake with {}:{} timed out", profile.host, profile.port))?
+                .ok_or_else(|| format!("{UNREACHABLE}SSH handshake with {}:{} timed out", profile.host, profile.port))?
                 .map_err(conn_err)?;
             (h, Some(jconn))
         } else {
@@ -414,7 +436,7 @@ fn establish<'a>(
                 client::connect(config(&profile.host, profile.port), (profile.host.as_str(), profile.port), handler),
             )
             .await
-            .ok_or_else(|| format!("connection to {}:{} timed out", profile.host, profile.port))?
+            .ok_or_else(|| format!("{UNREACHABLE}connection to {}:{} timed out", profile.host, profile.port))?
             .map_err(conn_err)?;
             (h, None)
         };
@@ -694,6 +716,21 @@ pub async fn ssh_disconnect(app: AppHandle, conn_id: String) -> Result<(), Strin
     Ok(())
 }
 
+/// How long a server may take to answer `conn_check`: Wi-Fi needs a moment after a sleep.
+const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Asks the server for a sign of life and closes the connection if none comes. For when the PC
+/// wakes up: by themselves, keepalives take a minute and a half to notice a dead connection.
+#[tauri::command]
+pub async fn conn_check(app: AppHandle, state: State<'_, AppState>, conn_id: String) -> Result<(), String> {
+    let conn = state.conn(&conn_id)?;
+    if !matches!(tokio::time::timeout(CHECK_TIMEOUT, conn.handle.send_ping()).await, Ok(Ok(()))) {
+        cleanup_conn(&app, &conn_id, "connection lost: no answer from the server");
+        let _ = conn.handle.disconnect(Disconnect::ByApplication, "bye", "en").await;
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn conn_list(state: State<'_, AppState>) -> Result<Vec<ConnInfo>, String> {
     Ok(state
@@ -881,6 +918,41 @@ mod tests {
         let (asked, stalled) = tokio::join!(handshake(limit, think, true), handshake(limit, think, false));
         assert_eq!(asked, Some(true), "gave up although only the user was slow");
         assert_eq!(stalled, None, "a connection that hangs must still time out");
+    }
+
+    /// Connects like `Client`, but takes or leaves every host key.
+    struct Anyone(bool);
+    impl client::Handler for Anyone {
+        type Error = anyhow::Error;
+        async fn check_server_key(&mut self, _: &PublicKeyOrCertificate) -> Result<bool, Self::Error> {
+            Ok(self.0)
+        }
+    }
+
+    /// Hi-Way reconnects by itself only after an error that is marked `UNREACHABLE`.
+    #[tokio::test]
+    async fn a_server_that_is_away_is_worth_another_try_a_refused_host_key_is_not() {
+        let connect = |port: u16, accept| async move {
+            conn_err(client::connect(Arc::new(client::Config::default()), ("127.0.0.1", port), Anyone(accept)).await.err().unwrap())
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            drop(listener.accept().await.unwrap()); // starting up or shutting down: hangs up at once
+            let cfg = russh::server::Config { keys: vec![crate::keys::generate_private("ed25519").unwrap()], ..Default::default() };
+            let (stream, _) = listener.accept().await.unwrap();
+            if let Ok(s) = russh::server::run_stream(Arc::new(cfg), stream, TestServer).await {
+                let _ = s.await;
+            }
+        });
+        let hung_up = connect(port, true).await;
+        assert!(hung_up.starts_with(UNREACHABLE), "{hung_up}");
+        assert_eq!(connect(port, false).await, "Host key was rejected");
+        server.await.unwrap(); // nobody listens now
+        let refused = connect(port, true).await;
+        assert!(refused.starts_with(UNREACHABLE), "{refused}");
+        assert!(in_context("jump host 'x'", &refused).starts_with("UNREACHABLE:jump host 'x': "));
+        assert_eq!(in_context("jump host 'x'", "Host key was rejected"), "jump host 'x': Host key was rejected");
     }
 
     #[tokio::test]

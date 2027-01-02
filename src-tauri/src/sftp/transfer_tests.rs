@@ -187,8 +187,22 @@ impl russh_sftp::server::Handler for Fake {
             return Err(StatusCode::Failure);
         }
         let n = d.nodes.remove(&from).ok_or(StatusCode::NoSuchFile)?;
-        d.nodes.insert(to, n);
+        d.nodes.insert(to.clone(), n);
+        // what is in a folder goes with it
+        let inside: Vec<String> = d.nodes.keys().filter(|p| p.starts_with(&format!("{from}/"))).cloned().collect();
+        for p in inside {
+            let n = d.nodes.remove(&p).unwrap();
+            d.nodes.insert(format!("{to}{}", &p[from.len()..]), n);
+        }
         Ok(ok(id))
+    }
+
+    async fn rmdir(&mut self, id: u32, path: String) -> Result<Status, StatusCode> {
+        let mut d = self.disk.lock().unwrap();
+        if d.nodes.keys().any(|p| p.starts_with(&format!("{path}/"))) {
+            return Err(StatusCode::Failure);
+        }
+        d.nodes.remove(&path).map(|_| ok(id)).ok_or(StatusCode::NoSuchFile)
     }
 
     async fn extended(&mut self, id: u32, request: String, data: Vec<u8>) -> Result<Packet, StatusCode> {
@@ -599,4 +613,213 @@ fn every_item_of_a_folder_gets_its_own_name() {
         assert_eq!(names(&[("README", false), ("readme", false), ("ReadMe", false)]), ["README", "readme (2)", "ReadMe (3)"]);
         assert_eq!(names(&[("ÄB", false), ("äb", false)]), ["ÄB", "äb (2)"]);
     }
+}
+
+// ───────────────────────── new files, archives ─────────────────────────
+
+use super::archive::for_tests::{Answer, compress_with, extract_with};
+
+#[tokio::test]
+async fn a_new_file_is_empty_and_replaces_nothing() {
+    let r = Rig::new(|d| d.put("/srv/there", b"data", FILE | 0o644, ME)).await;
+    create_empty(&r.s, "/srv/new").await.unwrap();
+    assert_eq!(r.node("/srv/new").data, b"");
+    let e = create_empty(&r.s, "/srv/there").await.unwrap_err();
+    assert!(e.contains("already exists"), "{e}");
+    assert_eq!(r.node("/srv/there").data, b"data");
+    let r = Rig::new(|d| d.locked_folder = true).await;
+    let e = create_empty(&r.s, "/srv/new").await.unwrap_err();
+    assert!(!e.contains("already exists"), "{e}");
+}
+
+/// Plays the server's tar: `files` (name, or `name/` for a folder) appear where it was told to extract to.
+fn unpacks(r: &Rig, files: &[&str], status: u32) -> impl FnOnce(&'static str, Vec<String>) -> std::future::Ready<Answer> {
+    let disk = r.disk.clone();
+    let files: Vec<String> = files.iter().map(|f| f.to_string()).collect();
+    move |_, lines| {
+        let mut d = disk.lock().unwrap();
+        for f in files {
+            let path = format!("{}/{}", lines[2], f.trim_end_matches('/'));
+            d.put(&path, b"new", if f.ends_with('/') { DIR | 0o755 } else { FILE | 0o644 }, ME);
+        }
+        std::future::ready(Ok((Some(status), "tar: trouble".into())))
+    }
+}
+
+#[tokio::test]
+async fn an_archive_is_extracted_without_replacing_anything() {
+    let start = |d: &mut Disk| {
+        for (p, mode) in [("/w", DIR), ("/w/site.tar.gz", FILE), ("/w/index.html", FILE), ("/w/site", DIR), ("/w/site/old", FILE)] {
+            d.put(p, b"old", mode | 0o755, ME);
+        }
+    };
+    let before = ["/w", "/w/index.html", "/w/site", "/w/site.tar.gz", "/w/site/old"].map(String::from).to_vec();
+    let with = |more: &[&str]| {
+        let mut v = before.clone();
+        v.extend(more.iter().map(|m| m.to_string()));
+        v.sort();
+        v
+    };
+    for (files, here, path, clashes, added) in [
+        // nothing in the way
+        (&["a", "b/", "b/c"][..], true, "/w", 0, &["/w/a", "/w/b", "/w/b/c"][..]),
+        (&["a"], true, "/w/a", 0, &["/w/a"]),
+        // one name is taken: all of it goes into a folder of its own, whose name is taken too
+        (&["a", "index.html"], true, "/w/site (2)", 1, &["/w/site (2)", "/w/site (2)/a", "/w/site (2)/index.html"]),
+        // into a folder; one that is in the archive already is not put into another
+        (&["a", "b"], false, "/w/site (2)", 0, &["/w/site (2)", "/w/site (2)/a", "/w/site (2)/b"]),
+        (&["site/", "site/x"], false, "/w/site (2)", 0, &["/w/site (2)", "/w/site (2)/x"]),
+        (&["site"], false, "/w/site (2)", 0, &["/w/site (2)", "/w/site (2)/site"]),
+    ] {
+        let r = Rig::new(start).await;
+        let got = extract_with(&r.s, "/w/site.tar.gz", here, unpacks(&r, files, 0)).await.unwrap();
+        assert_eq!(got, (path.to_string(), clashes), "{files:?}");
+        assert_eq!(r.paths(), with(added), "{files:?}");
+        assert_eq!(r.node("/w/index.html").data, b"old", "{files:?}");
+    }
+    // whatever goes wrong, nothing is left behind
+    for (files, status, want) in [(&["a", "b/", "b/c"][..], 2, "tar: trouble"), (&["a"], 127, "not installed"), (&[], 0, "empty")] {
+        let r = Rig::new(start).await;
+        let e = extract_with(&r.s, "/w/site.tar.gz", true, unpacks(&r, files, status)).await.unwrap_err();
+        assert!(e.contains(want), "{e}");
+        assert_eq!(r.paths(), before, "{want}");
+    }
+    let r = Rig::new(start).await;
+    let e = extract_with(&r.s, "/w/site.tar.gz", true, async |_, _| Err(CANCELLED.into())).await.unwrap_err();
+    assert_eq!((e.as_str(), r.paths()), (CANCELLED, before.clone()));
+}
+
+#[tokio::test]
+async fn names_that_could_mean_something_else_are_refused() {
+    let r = Rig::new(|d| d.put("/w", b"", DIR | 0o755, ME)).await;
+    let never = async |_: &'static str, _: Vec<String>| -> Answer { panic!("a command was run") };
+    for path in ["/w/notes.txt", "/w/a[1].zip", "/w/a*.zip", "/w/a\nb.tar"] {
+        extract_with(&r.s, path, true, never).await.unwrap_err();
+    }
+    for (names, name) in [(&["a"][..], "x.rar"), (&["a\nb"], "x.zip"), (&["../a"], "x.zip"), (&[".."], "x.zip"), (&["a"], "b/x.zip")] {
+        compress_with(&r.s, "/w", names, name, never).await.unwrap_err();
+    }
+    assert_eq!(r.paths(), ["/w"]);
+}
+
+#[tokio::test]
+async fn an_archive_appears_only_when_it_is_complete() {
+    let packs = |r: &Rig, status: u32| {
+        let disk = r.disk.clone();
+        async move |_: &'static str, lines: Vec<String>| -> Answer {
+            assert_eq!(lines[0], "tgz");
+            assert!(lines[2].starts_with("/w/.hiway-") && lines[2].ends_with(".tar.gz"), "{}", lines[2]);
+            assert_eq!(lines[3..], ["a", "-b"]);
+            disk.lock().unwrap().put(&lines[2], b"zipped", FILE | 0o644, ME);
+            Ok((Some(status), "tar: trouble".into()))
+        }
+    };
+    let start = |d: &mut Disk| d.put("/w/taken.tar.gz", b"old", FILE | 0o644, ME);
+    for (status, changed) in [(0, false), (3, true)] {
+        let r = Rig::new(start).await;
+        let got = compress_with(&r.s, "/w", &["a", "-b"], "new.tar.gz", packs(&r, status)).await.unwrap();
+        assert_eq!(got, ("/w/new.tar.gz".into(), changed));
+        assert_eq!(r.paths(), ["/w/new.tar.gz", "/w/taken.tar.gz"]);
+    }
+    let r = Rig::new(start).await;
+    let e = compress_with(&r.s, "/w", &["a", "-b"], "new.tar.gz", packs(&r, 2)).await.unwrap_err();
+    assert!(e.contains("trouble"), "{e}");
+    let e = compress_with(&r.s, "/w", &["a", "-b"], "taken.tar.gz", packs(&r, 0)).await.unwrap_err();
+    assert!(e.contains("already exists"), "{e}");
+    assert_eq!(r.paths(), ["/w/taken.tar.gz"], "nothing left behind");
+    assert_eq!(r.node("/w/taken.tar.gz").data, b"old");
+}
+
+/// The scripts themselves, in a real shell with real tools, next to a real SFTP server.
+/// `HIWAY_SFTP_SERVER=$(cygpath -w /usr/lib/ssh/sftp-server.exe) HIWAY_SH=$(cygpath -w /usr/bin/sh.exe) cargo test --lib real_archives -- --ignored`
+#[tokio::test]
+#[ignore = "needs HIWAY_SFTP_SERVER and HIWAY_SH = a Unix shell with tar, gzip and unzip"]
+async fn real_archives_are_made_and_extracted() {
+    let sh = std::env::var("HIWAY_SH").expect("HIWAY_SH");
+    let dir = std::env::temp_dir().join(format!("hiway-archive-{}", uuid::Uuid::new_v4()));
+    // a folder name that a shell or tar would trip over
+    let w = dir.join("it's $(here) 100%");
+    std::fs::create_dir_all(w.join("sub dir/deep")).unwrap();
+    std::fs::write(w.join("sub dir/deep/größe.txt"), b"deep").unwrap();
+    std::fs::write(w.join("-rf"), b"dash").unwrap();
+    std::fs::write(w.join("@list"), b"at").unwrap();
+    std::fs::write(w.join("$HOME;ls"), b"dollar").unwrap();
+    let mut server = tokio::process::Command::new(std::env::var("HIWAY_SFTP_SERVER").expect("HIWAY_SFTP_SERVER"))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let pipe = tokio::io::join(server.stdout.take().unwrap(), server.stdin.take().unwrap());
+    let s = SftpSession::new(pipe).await.unwrap();
+    let posix = |p: &Path| {
+        let p = p.to_string_lossy().replace('\\', "/");
+        let (drive, rest) = p.split_once(":/").unwrap();
+        format!("/{}/{rest}", drive.to_lowercase())
+    };
+    let at = posix(&w);
+    let run = async |script: &'static str, lines: Vec<String>| -> Answer {
+        use tokio::io::AsyncWriteExt;
+        // as sshd does it: the login shell gets the command line, which starts sh
+        let mut c = tokio::process::Command::new(&sh)
+            .args(["-c", &format!("sh -c '{script}'")])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        c.stdin.take().unwrap().write_all((lines.join("\n") + "\n").as_bytes()).await.unwrap();
+        let o = c.wait_with_output().await.unwrap();
+        Ok((o.status.code().map(|c| c as u32), String::from_utf8_lossy(&[o.stdout, o.stderr].concat()).into_owned()))
+    };
+    let names = |d: &Path| {
+        let mut v: Vec<_> = std::fs::read_dir(d).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        v.sort();
+        v
+    };
+    let all = ["-rf", "@list", "$HOME;ls", "sub dir"];
+    compress_with(&s, &at, &all, "all: 1.tar.gz".replace(':', "").as_str(), run).await.unwrap();
+    assert_eq!(names(&w), ["$HOME;ls", "-rf", "@list", "all 1.tar.gz", "sub dir"]);
+
+    // everything is there already: it goes into a folder of its own
+    let (path, clashes) = extract_with(&s, &format!("{at}/all 1.tar.gz"), true, run).await.unwrap();
+    assert_eq!((path, clashes), (format!("{at}/all 1"), 4));
+    let out = w.join("all 1");
+    assert_eq!(names(&out), ["$HOME;ls", "-rf", "@list", "sub dir"]);
+    assert_eq!(std::fs::read(out.join("-rf")).unwrap(), b"dash");
+    assert_eq!(std::fs::read(out.join("sub dir/deep/größe.txt")).unwrap(), b"deep");
+
+    // a single compressed file
+    let gz = tokio::process::Command::new(&sh).args(["-c", "gzip -c ./-rf > log.1.gz"]).current_dir(&w).status().await.unwrap();
+    assert!(gz.success());
+    assert_eq!(extract_with(&s, &format!("{at}/log.1.gz"), true, run).await.unwrap(), (format!("{at}/log.1"), 0));
+    assert_eq!(std::fs::read(w.join("log.1")).unwrap(), b"dash");
+
+    // a zip (one stored file `in.txt` holding "hi"), and a damaged one
+    let name = b"in.txt";
+    let (crc, n) = (0xd8932aacu32.to_le_bytes(), name.len() as u16);
+    let meta = [&[0u8; 8][..], &crc, &2u32.to_le_bytes(), &2u32.to_le_bytes(), &n.to_le_bytes(), &[0, 0]].concat();
+    let local = [&b"PK\x03\x04\x0a\0"[..], &meta, name, b"hi"].concat();
+    let central = [&b"PK\x01\x02\x0a\0\x0a\0"[..], &meta, &[0; 14], name].concat();
+    let end = [&b"PK\x05\x06\0\0\0\0\x01\0\x01\0"[..], &(central.len() as u32).to_le_bytes(), &(local.len() as u32).to_le_bytes(), &[0, 0]].concat();
+    let zip = [local, central, end].concat();
+    std::fs::write(w.join("site.zip"), &zip).unwrap();
+    std::fs::write(w.join("bad.zip"), &zip[..40]).unwrap();
+    std::fs::write(w.join("bad.tgz"), b"not an archive").unwrap();
+    assert_eq!(extract_with(&s, &format!("{at}/site.zip"), false, run).await.unwrap(), (format!("{at}/site"), 0));
+    assert_eq!(std::fs::read(w.join("site/in.txt")).unwrap(), b"hi");
+    let before = names(&w);
+    for bad in ["bad.zip", "bad.tgz"] {
+        let e = extract_with(&s, &format!("{at}/{bad}"), true, run).await.unwrap_err();
+        println!("{bad}: {e}");
+    }
+    assert!(!w.join("x.zip").exists());
+    if let Err(e) = compress_with(&s, &at, &all, "x.zip", run).await {
+        println!("zip: {e}"); // Git for Windows has none
+        assert!(e.contains("Choose .tar.gz"), "{e}");
+        assert_eq!(names(&w), before, "something was left behind");
+    }
+    drop(s);
+    let _ = server.kill().await;
+    std::fs::remove_dir_all(&dir).unwrap();
 }

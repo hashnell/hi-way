@@ -4,7 +4,8 @@ import { type FormEvent, useState } from "react";
 import { vaultOlderCopies, vaultSetPassword } from "../api";
 import { MIN_PASSWORD, newPasswordError } from "../components/VaultGate";
 import { errMsg } from "../lib/util";
-import { getVault } from "../state/vault";
+import { getNotes } from "../state/notes";
+import { flushVaultLists, getVault, hydrateVaultLists } from "../state/vault";
 import { openModal, toast } from "../state/ui";
 import { Modal } from "./Modal";
 
@@ -26,7 +27,7 @@ async function warnOfOlderCopies() {
   );
 }
 
-function PasswordDialog({ action, close }: { action: Action; close: () => void }) {
+function PasswordDialog({ action, close, onDone }: { action: Action; close: () => void; onDone?: () => void }) {
   const [current, setCurrent] = useState("");
   const [pw, setPw] = useState("");
   const [confirm, setConfirm] = useState("");
@@ -34,6 +35,7 @@ function PasswordDialog({ action, close }: { action: Action; close: () => void }
   const [busy, setBusy] = useState(false);
   const needsCurrent = action !== "set";
   const needsNew = action !== "remove";
+  const [lockedNotes] = useState(() => getNotes().notes.some((n) => n.lock));
 
   const submit = async (e?: FormEvent) => {
     e?.preventDefault();
@@ -46,12 +48,18 @@ function PasswordDialog({ action, close }: { action: Action; close: () => void }
     setErr(null);
     try {
       getVault().set(await vaultSetPassword(needsCurrent ? current : null, needsNew ? pw : null));
+      if (!needsNew && lockedNotes) {
+        // the backend took the locks off: get the notes again, now with what was hidden
+        await flushVaultLists();
+        await hydrateVaultLists();
+      }
       toast.success(
         action === "remove" ? "Master password removed" : action === "set" ? "Master password set" : "Master password changed",
         action === "remove" ? "The vault now opens with your Windows account alone." : "It will be asked for the next time Hi-Way starts.",
       );
       close();
       if (needsNew) void warnOfOlderCopies();
+      onDone?.();
     } catch (e) {
       setErr(errMsg(e));
       setBusy(false);
@@ -95,7 +103,7 @@ function PasswordDialog({ action, close }: { action: Action; close: () => void }
         {needsNew && field("Repeat it", confirm, setConfirm)}
         <div className="hint">
           {action === "remove"
-            ? "Without a master password the vault stays encrypted, but opens by itself for your Windows account."
+            ? `Without a master password the vault stays encrypted, but opens by itself for your Windows account.${lockedNotes ? " Your locked notes will no longer be locked." : ""}`
             : `At least ${MIN_PASSWORD} characters. A forgotten master password cannot be recovered — the vault can only be started over, empty.`}
         </div>
         {err && <div className="form-error">{err}</div>}
@@ -105,6 +113,6 @@ function PasswordDialog({ action, close }: { action: Action; close: () => void }
   );
 }
 
-export function openMasterPasswordDialog(action: Action) {
-  openModal((close) => <PasswordDialog action={action} close={close} />);
+export function openMasterPasswordDialog(action: Action, onDone?: () => void) {
+  openModal((close) => <PasswordDialog action={action} close={close} onDone={onDone} />);
 }

@@ -1,5 +1,5 @@
 // Vault state on the UI side: whether it is open, and the plumbing that keeps the UI's lists
-// (bookmarks, snippets, quick-connect history) in the encrypted vault instead of localStorage.
+// (bookmarks, snippets, notes, quick-connect history) in the encrypted vault instead of localStorage.
 
 import { create } from "zustand";
 import { type VaultItemKind, type VaultMode, type VaultStatus, vaultGetItems, vaultSetItems, vaultStatus } from "../api";
@@ -63,6 +63,7 @@ export async function hydrateVaultLists() {
         hydrated.delete(kind);
         apply(items);
         hydrated.add(kind);
+        unsavedKinds.delete(kind);
       } catch (e) {
         toast.error(`Could not load ${kind} from the vault`, e);
       }
@@ -74,6 +75,8 @@ export async function hydrateVaultLists() {
 // can never land on disk out of order.
 const pending = new Map<VaultItemKind, unknown[]>();
 const writing = new Map<VaultItemKind, Promise<void>>();
+/** lists whose last change could not be written */
+const unsavedKinds = new Set<VaultItemKind>();
 
 function save(kind: VaultItemKind, items: unknown[]) {
   pending.set(kind, items);
@@ -84,7 +87,9 @@ function save(kind: VaultItemKind, items: unknown[]) {
       pending.delete(kind);
       try {
         await vaultSetItems(kind, next);
+        unsavedKinds.delete(kind);
       } catch (e) {
+        unsavedKinds.add(kind);
         toast.error(`Could not save ${kind}`, e);
       }
     }
@@ -93,9 +98,25 @@ function save(kind: VaultItemKind, items: unknown[]) {
   writing.set(kind, write());
 }
 
+/** Whether a list holds what the vault has: not before it is loaded, nor while the vault is locked. */
+export const listReady = (kind: VaultItemKind) => hydrated.has(kind);
+
+/** After `flushVaultLists`: whether the changes to a list did reach the vault. */
+export const listSaved = (kind: VaultItemKind) => !unsavedKinds.has(kind);
+
+const unsaved = new Set<() => unknown>();
+/** `save` is called before the lists are flushed, to put in what is still being typed; if it
+ * returns a promise, that is waited for. Returns the way to stop that. */
+export function beforeFlush(save: () => unknown): () => void {
+  unsaved.add(save);
+  return () => void unsaved.delete(save);
+}
+
 /** Resolves once every change to the lists has been written. */
 export async function flushVaultLists() {
+  const more = [...unsaved].map((save) => save());
   while (writing.size) await Promise.all(writing.values());
+  await Promise.allSettled(more);
 }
 
 /** Empties the lists here, without a change to the vault (it has just been locked). */

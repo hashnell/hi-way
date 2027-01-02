@@ -40,6 +40,23 @@ const P: Record<string, string> = {
   dup: "M8 8h11v11H8zM5 16V5h11M13.5 11v5M11 13.5h5",
   bookmark: "M6 4h12v17l-6-4-6 4z",
   code: "M8 7l-5 5 5 5M16 7l5 5-5 5M13.5 5l-3 14",
+  // notes
+  pin: "M9 4h6l-1 6 3 3H7l3-3zM12 13v7",
+  lock: "M6 11h12v9H6zM8.5 11V8a3.5 3.5 0 0 1 7 0v3",
+  format: "M7 16L12 4l5 12M8.7 12h6.6M5 20h14",
+  palette:
+    "M12 3a9 9 0 0 0 0 18c1.4 0 2-1 2-2s-.7-1.4-.7-2.3c0-1 .8-1.7 1.7-1.7h2a4 4 0 0 0 4-4c0-4.4-4-8-9-8zM7.5 12h.01M9.5 8h.01M14 7.5h.01M17 10.5h.01",
+  bell: "M6 16v-5a6 6 0 0 1 12 0v5l1.5 2h-15zM10 21h4",
+  image: "M4 5h16v14H4zM4 16l5-5 4 4 2-2 5 5M15.5 9h.01",
+  more: "M11.2 5a.8.8 0 1 0 1.6 0 .8.8 0 1 0-1.6 0zM11.2 12a.8.8 0 1 0 1.6 0 .8.8 0 1 0-1.6 0zM11.2 19a.8.8 0 1 0 1.6 0 .8.8 0 1 0-1.6 0z",
+  undo: "M8 6l-4 4 4 4M4 10h10a5 5 0 0 1 0 10h-3",
+  redo: "M16 6l4 4-4 4M20 10H10a5 5 0 0 0 0 10h3",
+  checkbox: "M4 4h16v16H4zM8 12l3 3 5-6",
+  label: "M3 12V5a2 2 0 0 1 2-2h7l9 9-9 9zM8 8h.01",
+  eraser: "M8 20h12M4 15L14 5l6 6-9 9H8z",
+  marker: "M4 20h6M9 17l-3-3 9-10 5 5-10 9zM6 14l-2 4h4",
+  grid: "M4 4h7v9H4zM13 4h7v5h-7zM13 11h7v9h-7zM4 15h7v5H4z",
+  grip: "M9 6h.01M15 6h.01M9 12h.01M15 12h.01M9 18h.01M15 18h.01",
 };
 
 export function Icon({ name, size = 16, className }: { name: keyof typeof P | string; size?: number; className?: string }) {

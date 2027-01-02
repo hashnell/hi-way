@@ -41,6 +41,9 @@ pub struct SessionProfile {
     pub forwards: Vec<ForwardSpec>,
     #[serde(default)]
     pub color_tag: Option<String>,
+    /// a production server: the UI frames it in red and asks before pasting or broadcasting
+    #[serde(default)]
+    pub production: bool,
     #[serde(default)]
     pub term: Option<serde_json::Value>,
     #[serde(default)]

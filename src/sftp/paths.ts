@@ -102,6 +102,12 @@ export function localParent(p: string): string | null {
   return /^[A-Za-z]:$/.test(parent) ? parent + "\\" : parent;
 }
 
+const ARCHIVE = /^(.+?)(\.tar\.(?:gz|bz2|xz|zst)|\.(?:tgz|tbz2?|txz|tzst|tar|zip|gz|bz2|xz))$/is;
+
+/** The name of an archive without its ending; null if it is none that can be extracted. Keep in
+ * sync with `KINDS` in src-tauri/src/sftp/archive.rs. */
+export const archiveStem = (name: string): string | null => ARCHIVE.exec(name)?.[1] ?? null;
+
 export function baseName(p: string): string {
   const t = p.replace(/[\\/]+$/, "");
   const i = Math.max(t.lastIndexOf("/"), t.lastIndexOf("\\"));

@@ -1,4 +1,4 @@
-import { type ReactNode, useEffect, useRef, useState } from "react";
+import { type KeyboardEvent, type ReactNode, useEffect, useRef, useState } from "react";
 import { cls } from "../lib/util";
 import { openModal } from "../state/ui";
 
@@ -10,6 +10,8 @@ export function Modal(props: {
   width?: number;
   className?: string;
   danger?: boolean;
+  /** keys pressed anywhere in the dialog */
+  onKeyDown?: (e: KeyboardEvent) => void;
 }) {
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -30,6 +32,7 @@ export function Modal(props: {
       role="dialog"
       aria-modal="true"
       tabIndex={-1}
+      onKeyDown={props.onKeyDown}
     >
       <div className="modal__head">
         <div className="modal__title">{props.title}</div>
@@ -80,7 +83,7 @@ export function confirmDialog(opts: {
         );
       },
       () => resolve(false),
-      opts.overLock,
+      { overLock: opts.overLock },
     );
   });
 }

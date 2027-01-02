@@ -37,6 +37,7 @@ function describeCounts(c: Partial<VaultCounts>, empty = "nothing"): string {
     c.folders && plural(c.folders, "folder"),
     c.bookmarks && plural(c.bookmarks, "bookmark"),
     c.snippets && plural(c.snippets, "snippet"),
+    c.notes && plural(c.notes, "note"),
     c.quickHistory && plural(c.quickHistory, "history entry", "history entries"),
   ].filter(Boolean);
   return parts.join(", ") || empty;
@@ -50,6 +51,7 @@ function describeContents(raw: ExportContents): string {
     folders: n(raw.folders),
     bookmarks: n(raw.bookmarks),
     snippets: n(raw.snippets),
+    notes: n(raw.notes),
     quickHistory: n(raw.quickHistory),
   };
   const saved = n(raw.savedPasswords);
@@ -72,8 +74,18 @@ const SETTING_LABELS: Record<keyof Settings, string> = {
   autoLockMinutes: "Lock automatically",
   maxTransfers: "SFTP transfers at once",
   cursorBlink: "Cursor blink",
+  autoReconnect: "Reconnect by itself",
+  restoreTabs: "Reopen the last tabs",
+  checkUpdates: "Look for updates",
+  editorPath: "Editor",
+  highlight: "Colour words in terminals",
+  highlightRed: "Words in red",
+  highlightYellow: "Words in yellow",
+  highlightGreen: "Words in green",
   sidebarCollapsed: "Sidebar collapsed",
   sidebarWidth: "Sidebar width",
+  notesCollapsed: "Notes folded away",
+  notesHeight: "Height of the notes",
   uiZoom: "Zoom",
 };
 
@@ -243,7 +255,7 @@ function ImportDialog({ info, close }: { info: ImportInfo; close: () => void }) 
         title: "Replace all saved data?",
         message: (
           <>
-            Your saved sessions, passwords, folders, bookmarks, snippets and history will be replaced by the ones in this
+            Your saved sessions, passwords, folders, bookmarks, snippets, notes and history will be replaced by the ones in this
             file{gone ? <> — <b>{gone}</b> that are not in the file will be gone</> : null}. A copy of the current vault is
             kept (vault-before-import-….dat in %APPDATA%\Hi-Way).
           </>

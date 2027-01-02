@@ -11,6 +11,8 @@ export interface Toast {
   kind: ToastKind;
   text: string;
   detail?: string;
+  /** buttons; a toast with any stays until it is clicked away */
+  actions?: { label: string; onClick: () => void }[];
 }
 
 // ── Modals ──
@@ -20,6 +22,8 @@ export interface ModalEntry {
   render: (close: () => void) => ReactNode;
   /** called when dismissed via Escape / backdrop */
   onDismiss?: () => void;
+  /** a click next to it closes it: for what has nothing to lose */
+  clickAway?: boolean;
   /** belongs to the lock screen: shown while the vault is locked, when all others are hidden */
   overLock?: boolean;
 }
@@ -50,14 +54,21 @@ interface UiState {
   hideMenu: () => void;
 }
 
+/** At most 6 toasts: the oldest go first, those that wait for an answer last. */
+function trimToasts(list: Toast[]): Toast[] {
+  const extra = list.length - 6;
+  const drop = new Set([...list.filter((t) => !t.actions), ...list.filter((t) => t.actions)].slice(0, Math.max(0, extra)));
+  return list.filter((t) => !drop.has(t));
+}
+
 export const useUi = create<UiState>((set, get) => ({
   toasts: [],
   modals: [],
   menu: null,
   pushToast: (t, ttl) => {
     const id = t.id ?? uuid();
-    set((s) => ({ toasts: [...s.toasts.filter((x) => x.id !== id), { ...t, id }].slice(-6) }));
-    const life = ttl ?? (t.kind === "error" ? 8000 : t.kind === "progress" ? 0 : 3500);
+    set((s) => ({ toasts: trimToasts([...s.toasts.filter((x) => x.id !== id), { ...t, id }]) }));
+    const life = ttl ?? (t.actions ? 0 : t.kind === "error" ? 8000 : t.kind === "progress" ? 0 : 3500);
     if (life > 0) setTimeout(() => get().dismissToast(id), life);
     return id;
   },
@@ -82,12 +93,30 @@ export const toast = {
   dismiss: (id: string) => useUi.getState().dismissToast(id),
 };
 
-export const openModal = (render: (close: () => void) => ReactNode, onDismiss?: () => void, overLock?: boolean) =>
-  useUi.getState().openModal({ render, onDismiss, overLock });
+export const openModal = (
+  render: (close: () => void) => ReactNode,
+  onDismiss?: () => void,
+  opts: Pick<ModalEntry, "clickAway" | "overLock"> = {},
+) => useUi.getState().openModal({ render, onDismiss, ...opts });
 
 export const showMenu = (e: { clientX: number; clientY: number; preventDefault?: () => void }, items: MenuItem[]) => {
   e.preventDefault?.();
   useUi.getState().showMenu(e.clientX, e.clientY, items);
 };
+
+// ── Escape ──
+
+const escapes: (() => void)[] = [];
+/** Escape runs `fn` instead of closing the dialog: for something smaller that is open in it. Returns the way to stop that. */
+export function onEscape(fn: () => void): () => void {
+  escapes.push(fn);
+  return () => void escapes.splice(escapes.indexOf(fn), 1);
+}
+/** Runs the latest of them; false if there is none. */
+export function runEscape(): boolean {
+  const fn = escapes[escapes.length - 1];
+  fn?.();
+  return !!fn;
+}
 
 export const anyModalOpen = () => useUi.getState().modals.length > 0;

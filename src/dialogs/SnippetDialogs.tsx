@@ -1,11 +1,12 @@
 import { type KeyboardEvent, useEffect, useRef, useState } from "react";
+import { activeGroup, arrowDir, ctrlTabDir, GroupTabs, stepGroup } from "../components/GroupTabs";
 import { Icon } from "../components/Icon";
 import { cls } from "../lib/util";
 import { getApp, getFocusedPane, useApp } from "../state/app";
 import { groupBookmarks } from "../state/bookmarks";
 import { getSnippets, type Snippet, useSnippets } from "../state/snippets";
 import { type MenuItem, openModal, toast } from "../state/ui";
-import { focusTerm, pasteText } from "../terminal/registry";
+import { focusTerm, pasteSnippet } from "../terminal/registry";
 import { confirmDialog, Modal } from "./Modal";
 
 /** The terminal pane a snippet would go to right now, if any. */
@@ -15,14 +16,14 @@ function targetPane() {
 }
 
 /** Pastes a snippet into the focused terminal pane and gives that pane the keyboard back. */
-export function runSnippet(s: Snippet) {
+export async function runSnippet(s: Snippet) {
   const p = targetPane();
   if (!p) return void toast.warn("Focus a terminal pane to paste a snippet");
-  if (!pasteText(p.id, s.body, s.run)) return void toast.warn(`Snippet “${s.name}”: the shell in this pane is not running`);
+  if ((await pasteSnippet(p.id, s)) === "closed") return void toast.warn(`Snippet “${s.name}”: the shell in this pane is not running`);
   requestAnimationFrame(() => focusTerm(p.id));
 }
 
-function SnippetForm({ initial, done }: { initial: Partial<Snippet>; done: (saved: boolean) => void }) {
+function SnippetForm({ initial, done }: { initial: Partial<Snippet>; done: (saved: Partial<Snippet> | null) => void }) {
   const groups = [...new Set(useSnippets((s) => s.snippets).map((s) => s.group).filter(Boolean))];
   const [s, setS] = useState({ name: "", group: "", body: "", run: false, ...initial });
   const [err, setErr] = useState<string | null>(null);
@@ -35,17 +36,17 @@ function SnippetForm({ initial, done }: { initial: Partial<Snippet>; done: (save
     if (!s.name.trim()) return setErr("Name required");
     if (!s.body.trim()) return setErr("Snippet text required");
     getSnippets().save(s);
-    done(true);
+    done(s);
   };
 
   return (
     <Modal
       title={initial.id ? "Edit snippet" : "New snippet"}
-      onClose={() => done(false)}
+      onClose={() => done(null)}
       width={560}
       footer={
         <>
-          <button className="btn" onClick={() => done(false)}>
+          <button className="btn" onClick={() => done(null)}>
             Cancel
           </button>
           <button className="btn btn--primary" onClick={submit}>
@@ -104,8 +105,8 @@ function SnippetForm({ initial, done }: { initial: Partial<Snippet>; done: (save
   );
 }
 
-/** Opens the add / edit form. Resolves true if the snippet was saved. */
-export function editSnippet(initial: Partial<Snippet>): Promise<boolean> {
+/** Opens the add / edit form. Resolves to what was saved, or null if it was cancelled. */
+export function editSnippet(initial: Partial<Snippet>): Promise<Partial<Snippet> | null> {
   return new Promise((resolve) => {
     openModal(
       (close) => (
@@ -117,7 +118,7 @@ export function editSnippet(initial: Partial<Snippet>): Promise<boolean> {
           }}
         />
       ),
-      () => resolve(false),
+      () => resolve(null),
     );
   });
 }
@@ -126,6 +127,9 @@ function preview(body: string) {
   const lines = body.split("\n");
   return lines.length > 1 ? `${lines[0]}  … (+${lines.length - 1} line${lines.length > 2 ? "s" : ""})` : body;
 }
+
+/** The group tab last open, for the next time the dialog opens (this run only: group names belong in the vault). */
+let lastTab = "";
 
 function SnippetManager({ close }: { close: () => void }) {
   const snippets = useSnippets((s) => s.snippets);
@@ -136,24 +140,45 @@ function SnippetManager({ close }: { close: () => void }) {
   });
   const [q, setQ] = useState("");
   const [sel, setSel] = useState(0);
+  const [tab, setTab] = useState(lastTab);
   const tbody = useRef<HTMLTableSectionElement>(null);
+  const tabbar = useRef<HTMLDivElement>(null);
+  const filter = useRef<HTMLInputElement>(null);
 
   const query = q.trim().toLowerCase();
   const shown = query
     ? snippets.filter((s) => s.name.toLowerCase().includes(query) || s.group.toLowerCase().includes(query) || s.body.toLowerCase().includes(query))
     : snippets;
-  const groups = groupBookmarks(shown);
+  // one tab per group; a filter looks through all of them and lists its matches under group headings
+  const tabs = groupBookmarks(snippets);
+  const active = activeGroup(tabs, tab);
+  const showTabs = tabs.length > 1 || !!active;
+  const groups = query ? groupBookmarks(shown) : tabs.filter((t) => t.group === active);
   const flat = groups.flatMap((g) => g.items);
   const selId = flat[Math.min(sel, flat.length - 1)]?.id;
 
-  useEffect(() => setSel(0), [query]);
+  useEffect(() => setSel(0), [query, active]);
   useEffect(() => {
     tbody.current?.querySelector(".sn-row--sel")?.scrollIntoView({ block: "nearest" });
   }, [selId]);
 
+  const openTab = (group: string) => {
+    lastTab = group;
+    setTab(group);
+    setQ("");
+    filter.current?.focus();
+  };
+
+  /** Add / edit, then show the tab the snippet ended up in (a filter stays as it is). */
+  const edit = async (initial: Partial<Snippet>) => {
+    const saved = await editSnippet(initial);
+    if (saved) setTab((lastTab = (saved.group ?? "").trim()));
+    requestAnimationFrame(() => filter.current?.focus());
+  };
+
   const paste = (s: Snippet) => {
     close();
-    runSnippet(s);
+    void runSnippet(s);
   };
 
   const del = async (s: Snippet) => {
@@ -170,7 +195,19 @@ function SnippetManager({ close }: { close: () => void }) {
     if (ok) remove(s.id);
   };
 
+  const onTabKey = (e: KeyboardEvent) => {
+    const dir = ctrlTabDir(e);
+    if (!dir) return;
+    e.preventDefault();
+    openTab(stepGroup(tabs, active, dir));
+  };
+
   const onFilterKey = (e: KeyboardEvent) => {
+    const dir = arrowDir(e);
+    if (!q && dir) {
+      e.preventDefault();
+      return openTab(stepGroup(tabs, active, dir));
+    }
     if (!flat.length) return;
     if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       e.preventDefault();
@@ -187,10 +224,11 @@ function SnippetManager({ close }: { close: () => void }) {
     <Modal
       title="Snippets"
       onClose={close}
+      onKeyDown={onTabKey}
       width={760}
       footer={
         <>
-          <button className="btn" style={{ marginRight: "auto" }} onClick={() => void editSnippet({})}>
+          <button className="btn" style={{ marginRight: "auto" }} onClick={() => void edit({ group: active })}>
             <Icon name="plus" size={13} /> Add…
           </button>
           <button className="btn" onClick={close}>
@@ -202,8 +240,9 @@ function SnippetManager({ close }: { close: () => void }) {
       <div className="input-row sn-filter">
         <Icon name="search" size={14} className="muted" />
         <input
+          ref={filter}
           className="input"
-          placeholder="Filter snippets — ↑↓ to choose, Enter to paste"
+          placeholder={`Filter ${showTabs ? "all " : ""}snippets — ↑↓ to choose, ${tabs.length > 1 ? "←→ to switch tab, " : ""}Enter to paste`}
           value={q}
           onChange={(e) => setQ(e.target.value)}
           onKeyDown={onFilterKey}
@@ -212,8 +251,16 @@ function SnippetManager({ close }: { close: () => void }) {
         />
       </div>
       {!canPaste && <div className="hint">No terminal pane is focused — snippets can be edited here, but not pasted.</div>}
-      <div className="sn-scroll">
-        <table className="table bm-table sn-table">
+      {showTabs && (
+        <GroupTabs
+          ref={tabbar}
+          tabs={tabs.map(({ group, items }) => ({ group, count: query ? (groups.find((g) => g.group === group)?.items.length ?? 0) : items.length }))}
+          active={query ? null : active}
+          onOpen={openTab}
+        />
+      )}
+      <div className="entry-scroll">
+        <table className="table bm-table table--compact sn-table">
           <thead>
             <tr>
               <th>Name</th>
@@ -223,7 +270,7 @@ function SnippetManager({ close }: { close: () => void }) {
           </thead>
           <tbody ref={tbody}>
             {groups.map(({ group, items }) => [
-              group ? (
+              query && group ? (
                 <tr key={`g:${group}`} className="bm-group">
                   <td colSpan={3}>{group}</td>
                 </tr>
@@ -252,7 +299,7 @@ function SnippetManager({ close }: { close: () => void }) {
                     <button className="icon-btn" title="Move down" disabled={!!query || i === items.length - 1} onClick={() => move(s.id, 1)}>
                       <Icon name="chevronDown" size={13} />
                     </button>
-                    <button className="icon-btn" title="Edit" onClick={() => void editSnippet(s)}>
+                    <button className="icon-btn" title="Edit" onClick={() => void edit(s)}>
                       <Icon name="edit" size={13} />
                     </button>
                     <button className="icon-btn" title="Delete" onClick={() => void del(s)}>
@@ -299,7 +346,7 @@ export function snippetMenuItems(): MenuItem[] {
   const canPaste = !!targetPane();
   for (const { group, items: list } of groupBookmarks(getSnippets().snippets)) {
     if (group) items.push({ header: true, label: group });
-    for (const s of list) items.push({ label: s.name, disabled: !canPaste, onClick: () => runSnippet(s) });
+    for (const s of list) items.push({ label: s.name, disabled: !canPaste, onClick: () => void runSnippet(s) });
   }
   if (items.length) items.push({ separator: true });
   items.push({ label: "New snippet…", onClick: () => void editSnippet({}) }, { label: "Manage snippets…", shortcut: "Ctrl+Shift+S", onClick: () => openSnippetManager() });

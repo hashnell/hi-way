@@ -1,3 +1,4 @@
+import { editorName } from "../state/editor";
 import { getSettings } from "../state/settings";
 import { openModal } from "../state/ui";
 import { Modal } from "./Modal";
@@ -21,7 +22,7 @@ const PREFIX_KEYS: [string, string][] = [
   ["?", "This help"],
 ];
 
-const DIRECT_KEYS: [string, string][] = [
+const directKeys = (): [string, string][] => [
   ["Ctrl+Shift+T", "New tab (duplicate connection)"],
   ["Ctrl+Shift+W", "Close pane"],
   ["Ctrl+Tab / Ctrl+Shift+Tab", "Next / previous tab"],
@@ -29,13 +30,20 @@ const DIRECT_KEYS: [string, string][] = [
   ["Ctrl+Shift+C / V", "Copy / paste"],
   ["Ctrl+Shift+Z", "Zoom pane"],
   ["Ctrl+Shift+S", "Snippets: paste a saved snippet into the focused terminal"],
+  ["Ctrl+Shift+N", "New note"],
+  ["Ctrl+V", "Notes: paste a screenshot, into a note or into the list (click it first) for a new one"],
+  ["← / → or Ctrl+Tab", "Snippets / bookmarks dialog: switch group tab (snippets: arrows with an empty filter)"],
   ["Ctrl+O", "SFTP bookmarks (when an SFTP pane is focused)"],
-  ["Ctrl+L", "SFTP: type or paste a folder path (or click the path bar)"],
+  ["Ctrl+L", "SFTP: edit the folder path (or click the path bar); a pasted path opens right away"],
   ["Ctrl+[ / Ctrl+]", "SFTP: copy the local / remote folder path"],
+  ["Drag beside a name / Shift+drag", "SFTP: draw a box to select files (Ctrl or Shift adds to the selection)"],
+  ["Shift+click / Ctrl+click", "SFTP: select a range / one more file"],
   ["F5 / F6", "SFTP: copy / move the selection to the other side"],
+  ["F7 / Shift+F7", "SFTP: new folder / new empty file"],
   ["Ctrl+Shift+B", "SFTP: synchronized browsing on / off"],
-  ["Enter / double-click", "SFTP: open the file in Notepad (remote: saves upload back)"],
+  ["Enter / double-click", `SFTP: open the file in ${editorName()} (remote: saves upload back)`],
   ["F5 (nothing selected) / Ctrl+R", "SFTP: refresh the folder"],
+  ["Tab / Shift+Tab", "SFTP: switch between the local and the remote list"],
   ["Alt+↑ / Backspace", "SFTP: up to the parent folder"],
   ["Alt+← / Alt+→", "SFTP: back / forward through the folders you opened"],
   ["Ctrl+Shift+L", "Lock Hi-Way (with a master password)"],
@@ -76,7 +84,7 @@ export function showKeyHelp() {
           <h4>Direct shortcuts</h4>
           <table className="keytable">
             <tbody>
-              {DIRECT_KEYS.map(([k, d]) => (
+              {directKeys().map(([k, d]) => (
                 <tr key={k}>
                   <td>
                     <kbd>{k}</kbd>

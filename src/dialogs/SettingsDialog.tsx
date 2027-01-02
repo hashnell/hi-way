@@ -1,13 +1,16 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { open as openFileDialog } from "@tauri-apps/plugin-dialog";
+import { editorsList } from "../api";
 import { cls } from "../lib/util";
+import { editorLabel } from "../state/editor";
 import { lockNow } from "../state/lock";
-import { DEFAULT_FONT, MAX_AUTO_LOCK, MAX_TRANSFERS, comboFromEvent, useSettings } from "../state/settings";
+import { DEFAULT_FONT, DEFAULT_SETTINGS, MAX_AUTO_LOCK, MAX_TRANSFERS, MAX_WORD_LIST, comboFromEvent, useSettings } from "../state/settings";
 import { useVault } from "../state/vault";
 import { ZOOM_LEVELS, setZoom } from "../state/zoom";
 import { openExportDialog } from "./ExportDialog";
 import { openImportDialog } from "./ImportDialog";
 import { openMasterPasswordDialog } from "./VaultDialogs";
-import { openModal } from "../state/ui";
+import { openModal, toast } from "../state/ui";
 import { THEMES, getTheme } from "../terminal/themes";
 import { Modal } from "./Modal";
 
@@ -66,6 +69,51 @@ function NumberField(props: { value: number; min: number; max: number; disabled?
     />
   );
 }
+
+const CHOOSE = "choose";
+
+/** Notepad, the editors found on this PC, or any other program. */
+function EditorField({ value, onChange }: { value: string; onChange: (path: string) => void }) {
+  const [found, setFound] = useState<string[]>([]);
+  useEffect(() => {
+    editorsList().then(setFound, () => {});
+  }, []);
+  const choose = async () => {
+    try {
+      const picked = await openFileDialog({ title: "Choose an editor", multiple: false, directory: false, filters: [{ name: "Programs", extensions: ["exe"] }] });
+      if (typeof picked !== "string" || !picked) return;
+      if (/\.exe$/i.test(picked)) onChange(picked);
+      else toast.warn("Choose a program (.exe)", picked);
+    } catch (e) {
+      toast.error("File picker unavailable", e);
+    }
+  };
+  const paths = found.some((p) => p.toLowerCase() === value.toLowerCase()) || !value ? found : [...found, value];
+  const shown = paths.find((p) => p.toLowerCase() === value.toLowerCase()) ?? "";
+  return (
+    <label className="field field--wide">
+      <span className="field__label">Edit files with</span>
+      <span className="setting-line">
+        <select className="input editor-select" value={shown} title={value || undefined} onChange={(e) => (e.target.value === CHOOSE ? void choose() : onChange(e.target.value))}>
+          <option value="">Notepad</option>
+          {paths.map((p) => (
+            <option key={p} value={p}>
+              {editorLabel(p)}
+            </option>
+          ))}
+          <option value={CHOOSE}>Choose a program…</option>
+        </select>
+        <span className="hint">For a file on a server, every save is uploaded back.</span>
+      </span>
+    </label>
+  );
+}
+
+const WORD_LISTS = [
+  ["highlightRed", "Red", "red"],
+  ["highlightYellow", "Yellow", "yellow"],
+  ["highlightGreen", "Green", "green"],
+] as const;
 
 function SettingsBody({ close }: { close: () => void }) {
   const st = useSettings();
@@ -133,7 +181,45 @@ function SettingsBody({ close }: { close: () => void }) {
           <input className="input" type="number" min={0} max={200000} step={1000} value={st.scrollback} onChange={(e) => st.set({ scrollback: Math.max(0, Number(e.target.value) || 0) })} />
         </label>
 
+        <h4 className="field--wide">Coloured words</h4>
+        <label className="check field--wide">
+          <input type="checkbox" checked={st.highlight} onChange={(e) => st.set({ highlight: e.target.checked })} />
+          Colour words like “error” and “warning” in terminal output
+        </label>
+        {st.highlight && (
+          <div className="field field--wide word-lists">
+            {WORD_LISTS.map(([key, label, colour]) => (
+              <label key={key}>
+                <span className="word-lists__label" style={{ color: preview[colour], background: preview.background }}>
+                  {label}
+                </span>
+                <textarea className="input" rows={2} maxLength={MAX_WORD_LIST} value={st[key]} onChange={(e) => st.set({ [key]: e.target.value })} spellCheck={false} />
+              </label>
+            ))}
+            <span className="word-lists__foot">
+              <span className="hint">
+                Separated by commas; whole words, in any case. “0 errors” stays plain, and so does text the program coloured itself.
+              </span>
+              <button
+                type="button"
+                className="btn btn--sm btn--ghost"
+                onClick={() => st.set(Object.fromEntries(WORD_LISTS.map(([key]) => [key, DEFAULT_SETTINGS[key]])))}
+              >
+                Default words
+              </button>
+            </span>
+          </div>
+        )}
+
         <h4 className="field--wide">Behaviour</h4>
+        <label className="check field--wide">
+          <input type="checkbox" checked={st.autoReconnect} onChange={(e) => st.set({ autoReconnect: e.target.checked })} />
+          Reconnect by itself after a network drop or the PC's sleep (needs a saved password, a key or the SSH agent)
+        </label>
+        <label className="check field--wide">
+          <input type="checkbox" checked={st.restoreTabs} onChange={(e) => st.set({ restoreTabs: e.target.checked })} />
+          Reopen the last tabs at the next start (each one connects when you open it)
+        </label>
         <label className="check field--wide">
           <input type="checkbox" checked={st.copyOnSelect} onChange={(e) => st.set({ copyOnSelect: e.target.checked })} />
           Copy on select
@@ -176,10 +262,11 @@ function SettingsBody({ close }: { close: () => void }) {
             </span>
           </span>
         </label>
+        <EditorField value={st.editorPath} onChange={(editorPath) => st.set({ editorPath })} />
 
         <h4 className="field--wide">Security</h4>
         <div className="field field--wide">
-          <span className="field__label">Saved data (sessions, passwords, bookmarks, snippets, history)</span>
+          <span className="field__label">Saved data (sessions, passwords, bookmarks, snippets, notes, history)</span>
           <div className="vault-setting">
             <span>
               {vaultMode === "password"
@@ -225,6 +312,12 @@ function SettingsBody({ close }: { close: () => void }) {
             </button>
           </span>
         </div>
+
+        <h4 className="field--wide">Updates</h4>
+        <label className="check field--wide">
+          <input type="checkbox" checked={st.checkUpdates} onChange={(e) => st.set({ checkUpdates: e.target.checked })} />
+          Ask GitHub once a day whether there is a new version (nothing is downloaded by itself)
+        </label>
 
         <h4 className="field--wide">Backup</h4>
         <div className="field field--wide">

@@ -1,7 +1,7 @@
 // Startup screen shown until the vault is open: first-run setup, master-password unlock,
 // and recovery when the vault cannot be opened. Also the lock screen over a running Hi-Way.
 
-import { type FormEvent, useState } from "react";
+import { type FormEvent, useEffect, useRef, useState } from "react";
 import { sshDisconnect, vaultCreate, vaultReset, vaultUnlock } from "../api";
 import { confirmDialog } from "../dialogs/Modal";
 import { cls, errMsg } from "../lib/util";
@@ -68,7 +68,7 @@ function Setup() {
     <form onSubmit={submit}>
       <h2 className="vault-card__title">Protect what Hi-Way saves</h2>
       <p className="vault-card__text">
-        Sessions, saved passwords, bookmarks, snippets and history are stored in one encrypted vault on this PC. Choose a master
+        Sessions, saved passwords, bookmarks, snippets, notes and history are stored in one encrypted vault on this PC. Choose a master
         password to unlock it each time Hi-Way starts.
       </p>
       <label className="field">
@@ -98,7 +98,7 @@ async function startOver(reason: string): Promise<void> {
     message: (
       <>
         {reason} Hi-Way will set the current vault file aside (it is renamed, not deleted) and start over with no saved sessions,
-        bookmarks or snippets.{getVault().opened && " Everything that is open now is closed: connections, shells and transfers."}
+        bookmarks, snippets or notes.{getVault().opened && " Everything that is open now is closed: connections, shells and transfers."}
       </>
     ),
     confirmLabel: "Start over",
@@ -120,6 +120,12 @@ function Unlock() {
   const [err, setErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const opened = useVault((s) => s.opened);
+  const input = useRef<HTMLInputElement>(null);
+
+  // Disabling the field while unlocking drops its focus: give it back after a wrong password.
+  useEffect(() => {
+    if (!busy) input.current?.focus();
+  }, [busy]);
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
@@ -141,7 +147,15 @@ function Unlock() {
       {opened && <p className="vault-card__text center">Connections, shells and transfers keep running.</p>}
       <label className="field">
         <span className="field__label">Master password</span>
-        <input className="input" type="password" value={pw} onChange={(e) => (setPw(e.target.value), setErr(null))} autoFocus disabled={busy} />
+        <input
+          ref={input}
+          className="input"
+          type="password"
+          value={pw}
+          onChange={(e) => (setPw(e.target.value), setErr(null))}
+          autoFocus
+          disabled={busy}
+        />
       </label>
       {err && <div className="form-error">{err}</div>}
       <button className="btn btn--primary vault-card__main" type="submit" disabled={busy || !pw}>

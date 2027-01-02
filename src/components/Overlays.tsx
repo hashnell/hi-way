@@ -10,6 +10,8 @@ export function ModalHost() {
   // Dialogs stay as they are behind the lock screen, with what was typed in them; ones that come
   // up meanwhile (a host key question…) wait there too.
   const locked = useVault((s) => s.state !== "unlocked");
+  // the dialog next to which the mouse went down: selecting text in it may well end outside
+  const pressed = useRef<string | null>(null);
   return (
     <>
       {modals.map((m, i) => (
@@ -17,6 +19,14 @@ export function ModalHost() {
           key={m.id}
           className={cls("modal-backdrop", i < modals.length - 1 && "modal-backdrop--under")}
           style={{ display: locked && !m.overLock ? "none" : undefined }}
+          onMouseDown={(e) => {
+            pressed.current = e.target === e.currentTarget ? m.id : null;
+          }}
+          onClick={(e) => {
+            if (!m.clickAway || e.target !== e.currentTarget || pressed.current !== m.id) return;
+            m.onDismiss?.();
+            closeModal(m.id);
+          }}
         >
           {m.render(() => closeModal(m.id))}
         </div>
@@ -31,11 +41,21 @@ export function Toasts() {
   return (
     <div className="toasts" aria-live="polite">
       {toasts.map((t) => (
-        <div key={t.id} className={cls("toast", `toast--${t.kind}`)} onClick={() => dismiss(t.id)} title="Click to dismiss">
+        <div key={t.id} className={cls("toast", `toast--${t.kind}`)} {...(t.kind === "progress" && t.actions ? {} : { onClick: () => dismiss(t.id), title: "Click to dismiss" })}>
           {t.kind === "progress" && <span className="spinner" />}
           <div className="toast__body">
             <div className="toast__text">{t.text}</div>
             {t.detail && <div className="toast__detail">{t.detail}</div>}
+            {t.actions && (
+              <div className="toast__actions">
+                {t.actions.map((a) => (
+                  // the click goes on to the toast, which closes (not one that shows work going on)
+                  <button key={a.label} className="btn btn--sm" onClick={a.onClick}>
+                    {a.label}
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
         </div>
       ))}

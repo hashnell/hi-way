@@ -20,6 +20,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::state::{es, AppState, Conn};
 
+pub mod archive;
+
 /// Error string returned by transfers that were cancelled (api.ts relies on it).
 const CANCELLED: &str = "CANCELLED";
 /// Size of the buffer used to move data between the SFTP pipeline and the local file.
@@ -493,6 +495,23 @@ pub async fn sftp_list(st: State<'_, SftpState>, sftp_id: String, path: String) 
 #[tauri::command]
 pub async fn sftp_mkdir(st: State<'_, SftpState>, sftp_id: String, path: String) -> Result<(), String> {
     st.get(&sftp_id)?.create_dir(path).await.map_err(es)
+}
+
+/// Makes a new, empty file. One that is there already stays as it is.
+#[tauri::command]
+pub async fn sftp_create_file(st: State<'_, SftpState>, sftp_id: String, path: String) -> Result<(), String> {
+    create_empty(&*st.get(&sftp_id)?, &path).await
+}
+
+async fn create_empty(s: &SftpSession, path: &str) -> Result<(), String> {
+    // EXCLUDE is what keeps an existing file, also one that appears just now; servers only say
+    // "failure" then, so look for the reason
+    let flags = OpenFlags::CREATE | OpenFlags::EXCLUDE | OpenFlags::WRITE;
+    match s.open_with_flags(path.to_string(), flags).await {
+        Ok(f) => f.close().await.map_err(es),
+        Err(_) if s.symlink_metadata(path.to_string()).await.is_ok() => Err(format!("{} already exists", posix_basename(path))),
+        Err(e) => Err(es(e)),
+    }
 }
 
 fn remove_tree<'a>(s: &'a SftpSession, path: String) -> Pin<Box<dyn Future<Output = Result<(), String>> + Send + 'a>> {
@@ -1953,6 +1972,16 @@ pub async fn local_mkdir(path: String) -> Result<(), String> {
 }
 
 /// Rename / move a local file or directory. Refuses to overwrite an existing target.
+/// Makes a new, empty file. One that is there already stays as it is.
+#[tauri::command]
+pub async fn local_create_file(path: String) -> Result<(), String> {
+    let r = tokio::fs::OpenOptions::new().write(true).create_new(true).open(&path).await;
+    r.map(|_| ()).map_err(|e| match e.kind() {
+        std::io::ErrorKind::AlreadyExists => format!("{path} already exists"),
+        _ => format!("{path}: {e}"),
+    })
+}
+
 #[tauri::command]
 pub async fn local_rename(from: String, to: String) -> Result<(), String> {
     if tokio::fs::symlink_metadata(&to).await.is_ok() {
@@ -1969,42 +1998,12 @@ pub async fn local_remove(paths: Vec<String>) -> Result<(), String> {
         .map_err(es)?
 }
 
-// ───────────────────────── open in editor (Notepad) ─────────────────────────
-
 /// Last-modified time of a local file in milliseconds, or None if it doesn't exist.
 #[tauri::command]
 pub fn local_mtime(path: String) -> Option<f64> {
     let m = std::fs::metadata(&path).ok()?;
     let t = m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
     Some(t.as_millis() as f64)
-}
-
-/// Opens a local file in the system text editor (Notepad on Windows).
-#[tauri::command]
-pub fn open_in_editor(path: String) -> Result<(), String> {
-    if !Path::new(&path).is_file() {
-        return Err(format!("{path}: not a file"));
-    }
-    #[cfg(windows)]
-    let mut cmd = {
-        let sysroot = std::env::var_os("SystemRoot").map(PathBuf::from).unwrap_or_else(|| "C:\\Windows".into());
-        let mut c = std::process::Command::new(sysroot.join("System32\\notepad.exe"));
-        c.arg(&path);
-        c
-    };
-    #[cfg(target_os = "macos")]
-    let mut cmd = {
-        let mut c = std::process::Command::new("open");
-        c.args(["-t", &path]);
-        c
-    };
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let mut cmd = {
-        let mut c = std::process::Command::new("xdg-open");
-        c.arg(&path);
-        c
-    };
-    cmd.spawn().map(|_| ()).map_err(|e| format!("could not start the editor: {e}"))
 }
 
 /// Permanently delete one local file or directory tree (no Recycle Bin). Used only after a

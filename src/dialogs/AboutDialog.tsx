@@ -3,6 +3,7 @@ import { useEffect, useState } from "react";
 import { Logo } from "../components/Icon";
 import { copyText } from "../lib/util";
 import { openModal, toast } from "../state/ui";
+import { checkForUpdates } from "../state/updates";
 import { Modal } from "./Modal";
 
 interface AboutInfo {
@@ -77,6 +78,9 @@ function AboutBody({ close }: { close: () => void }) {
         <>
           <button className="btn btn--ghost" onClick={() => void copyInfo()} disabled={!info}>
             Copy version info
+          </button>
+          <button className="btn btn--ghost" onClick={() => void checkForUpdates()}>
+            Check for updates
           </button>
           <button className="btn btn--primary" onClick={close} data-autofocus>
             Close

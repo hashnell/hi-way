@@ -5,16 +5,17 @@ import {
   editTempFile,
   editTempSynced,
   localMtime,
-  openInEditor,
   type FileEntry,
   localDrives,
   localHome,
+  localCreateFile,
   localDeletePermanent,
   localList,
   localMkdir,
   localRemove,
   localRename,
   sftpClose,
+  sftpCreateFile,
   sftpHome,
   sftpList,
   sftpMkdir,
@@ -28,12 +29,16 @@ import { showEditLeftovers } from "../dialogs/EditLeftovers";
 import { confirmDialog, promptDialog } from "../dialogs/Modal";
 import { Icon } from "../components/Icon";
 import { cls, copyText, errMsg, formatBytes, isTauri } from "../lib/util";
-import { useApp } from "../state/app";
+import { ConnLost } from "../components/ConnLost";
+import { getApp, useApp } from "../state/app";
 import type { Bookmark } from "../state/bookmarks";
+import { editFile, editorName, useEditorName } from "../state/editor";
 import { type MenuItem, anyModalOpen, showMenu, toast } from "../state/ui";
+import { askArchiveName, compress, extract } from "./archive";
 import { FileList, type FilesDragData } from "./FileList";
 import {
   applySteps,
+  archiveStem,
   baseName,
   crumbs,
   distinctNames,
@@ -70,6 +75,7 @@ export function SftpPane({
   const [drives, setDrives] = useState<string[]>([]);
   const [openError, setOpenError] = useState<string | null>(null);
   const conn = useApp((s) => s.connections[connId]);
+  const editor = useEditorName();
 
   const remoteLister = useCallback((p: string) => (sftpId ? sftpList(sftpId, p) : Promise.reject("SFTP not ready")), [sftpId]);
   const local = useBrowser(localList);
@@ -100,7 +106,7 @@ export function SftpPane({
     localHome()
       .then((h) => {
         setLocalHomeDir(h);
-        void localRef.current.navigate(h);
+        void localRef.current.navigate(getApp().panes[paneId]?.folders?.local ?? h, h);
       })
       .catch((e) => local.setError(`Local file access unavailable: ${errMsg(e)}`));
     localDrives()
@@ -116,6 +122,8 @@ export function SftpPane({
     setSftpId(null);
     setOpenError(null);
     remoteRef.current.reset();
+    // a tab of the last time: `gen` changes once it is connected
+    if (getApp().connections[connId]?.status !== "connected") return;
     sftpOpen(connId)
       .then((id) => {
         if (cancelled) {
@@ -135,15 +143,16 @@ export function SftpPane({
     };
   }, [connId, gen, paneId]);
 
-  // once the remote lister is ready, go home
+  // once the remote lister is ready, go to the folder of before (a reconnect, a restart) or home
   useEffect(() => {
     if (!sftpId) return;
+    const last = getApp().panes[paneId]?.folders?.remote;
     sftpHome(sftpId)
+      .catch(() => "/")
       .then((h) => {
         setRemoteHome(h || "/");
-        void remote.navigate(h || "/");
-      })
-      .catch(() => void remote.navigate("/"));
+        void remote.navigate(last ?? (h || "/"), h || "/");
+      });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sftpId, remote.navigate]);
 
@@ -319,7 +328,7 @@ export function SftpPane({
     else void upload(data.entries, destDir);
   };
 
-  // ── open in Notepad (double-click / Enter) ──
+  // ── open in the editor: Notepad or the one from the settings (double-click / Enter) ──
   // Local files open directly. Remote files are downloaded to a private temp folder and
   // opened; every save is uploaded back (like WinSCP's edit). Opening the file again shows what
   // the server has now: if that is no longer what the copy has, it is downloaded again. Temp
@@ -335,7 +344,7 @@ export function SftpPane({
     /** the last save did not reach the server */
     unsent: boolean;
   }
-  /** By temp path. A file can have several: Notepad may still show an older copy. */
+  /** By temp path. A file can have several: the editor may still show an older copy. */
   const edits = useRef(new Map<string, EditSession>());
   /** remote files being opened, so that a second Enter meanwhile does not open them twice */
   const opening = useRef(new Set<string>());
@@ -354,7 +363,7 @@ export function SftpPane({
       title: "Open a large file?",
       message: (
         <>
-          <code>{e.name}</code> is {formatBytes(e.size)}. Notepad may be slow with files this big. Open it anyway?
+          <code>{e.name}</code> is {formatBytes(e.size)}. {editorName()} may be slow with files this big. Open it anyway?
         </>
       ),
       confirmLabel: "Open",
@@ -363,7 +372,7 @@ export function SftpPane({
 
   async function editLocal(e: FileEntry) {
     if (!(await confirmBig(e))) return;
-    openInEditor(e.path).catch((err) => toast.error(`Could not open ${e.name}`, err));
+    editFile(e.path).catch((err) => toast.error(`Could not open ${e.name}`, err));
   }
 
   /** Whether the copy is what to open: it has changes the server lacks, or is what the server has. */
@@ -393,13 +402,13 @@ export function SftpPane({
     if (last && (await copyIsCurrent(last, sid))) {
       opened();
       if (last.unsent) toast.warn(`The last save of ${e.name} is not on the server`, "This is your copy. Save it again to upload it.");
-      openInEditor(last.local).catch((err) => toast.error(`Could not open ${e.name}`, err));
+      editFile(last.local).catch((err) => toast.error(`Could not open ${e.name}`, err));
       return;
     }
     if (!(await confirmBig(e))) return void opened();
     let local: string;
     try {
-      // never over the older copy: that may still be open in Notepad, with changes not saved yet
+      // never over the older copy: that may still be open in the editor, with changes not saved yet
       local = await editTempFile(e.name);
     } catch (err) {
       opened();
@@ -415,9 +424,9 @@ export function SftpPane({
             ed.mtime = m;
             ed.busy = false;
             noteSynced(local, m);
-            return openInEditor(local);
+            return editFile(local);
           })
-          .then(() => toast.info(`Editing ${e.name} in Notepad`, "Each save is uploaded back to the server."))
+          .then(() => toast.info(`Editing ${e.name} in ${editorName()}`, "Each save is uploaded back to the server."))
           .catch((err) => toast.error(`Could not open ${e.name}`, err))
           .finally(opened);
       },
@@ -468,7 +477,8 @@ export function SftpPane({
     };
   }, [paneId]);
 
-  // ── reveal: after a rename the list selects the entry again (under its new name) ──
+  // ── reveal: after a rename the list selects the entry again (under its new name), and a new
+  // folder once it is made. A path that is not in the list only gives the list the keyboard. ──
 
   const [reveal, setReveal] = useState<Record<"local" | "remote", { path: string; seq: number } | null>>({
     local: null,
@@ -534,14 +544,69 @@ export function SftpPane({
       label: "Folder name",
       validate: (v) => (!v.trim() ? "Name required" : v.includes("/") ? "Name must not contain /" : null),
     });
-    if (!name) return;
+    if (!name) return revealIn("remote", remote.path);
+    const path = posixJoin(remote.path, name.trim());
     try {
-      await sftpMkdir(sftpId, posixJoin(remote.path, name.trim()));
-      void remote.refresh();
+      await sftpMkdir(sftpId, path);
     } catch (err) {
       toast.error("Could not create folder", err);
+      return revealIn("remote", remote.path);
     }
+    await remoteRef.current.refresh();
+    revealIn("remote", path);
   }
+
+  async function remoteNewFile() {
+    if (!sftpId || !remote.path) return;
+    const name = await promptDialog({
+      title: "New file",
+      label: "File name",
+      validate: (v) => (!v.trim() ? "Name required" : v.includes("/") ? "Name must not contain /" : null),
+    });
+    if (!name) return revealIn("remote", remote.path);
+    const path = posixJoin(remote.path, name.trim());
+    let ok = true;
+    try {
+      await sftpCreateFile(sftpId, path);
+    } catch (err) {
+      ok = false;
+      toast.error("Could not create the file", err);
+    }
+    await remoteRef.current.refresh();
+    revealIn("remote", ok ? path : remote.path);
+  }
+
+  /** Shows the result of something that took its time: the user may be in another folder by now. */
+  async function showResult(path: string | null, dir: string) {
+    if (remoteRef.current.path !== dir) return;
+    await remoteRef.current.refresh();
+    if (path && posixParent(path) === dir) revealIn("remote", path);
+  }
+
+  async function remoteCompress(sel: FileEntry[]) {
+    const dir = remote.path;
+    if (!sftpId || !dir || !sel.length) return;
+    const only = sel.length === 1 ? sel[0] : null;
+    const suggested = only ? (only.isDir ? only.name : only.name.replace(/(?<=.)\.[^.]+$/, "")) : baseName(dir) || "archive";
+    const name = await askArchiveName({ suggested, count: sel.length, taken: new Set(remoteRef.current.entries.map((e) => e.name)) });
+    if (!name) return revealIn("remote", dir);
+    await showResult(await compress(sftpId, dir, sel.map((e) => e.name), name), dir);
+  }
+
+  async function remoteExtract(e: FileEntry, here: boolean) {
+    const dir = remote.path;
+    if (!sftpId) return;
+    await showResult(await extract(sftpId, e.path, here), dir);
+  }
+
+  const extractItems = (sel: FileEntry[]): MenuItem[] => {
+    const stem = sel.length === 1 && !sel[0].isDir ? archiveStem(sel[0].name) : null;
+    if (!stem) return [];
+    return [
+      { label: "Extract here", onClick: () => void remoteExtract(sel[0], true) },
+      { label: `Extract to “${stem.length > 40 ? `${stem.slice(0, 39)}…` : stem}”`, onClick: () => void remoteExtract(sel[0], false) },
+    ];
+  };
 
   /** Properties (Alt+Enter): owner, group, permissions, size, checksums. Nothing selected: the folder shown. */
   function remoteProperties(sel: FileEntry[]) {
@@ -567,14 +632,18 @@ export function SftpPane({
   };
 
   const remoteMenu = (sel: FileEntry[]): MenuItem[] => [
-    { label: "Edit in Notepad", shortcut: "Enter", disabled: sel.length !== 1 || sel[0].isDir, onClick: () => void editRemote(sel[0]) },
+    { label: `Edit in ${editor}`, shortcut: "Enter", disabled: sel.length !== 1 || sel[0].isDir, onClick: () => void editRemote(sel[0]) },
     { label: sel.length > 1 ? `Download ${sel.length} items` : "Download", shortcut: "F5", disabled: !sel.length || !local.path, onClick: () => void download(sel) },
     { label: "Move to local folder…", shortcut: "F6", disabled: !sel.length || !local.path, onClick: () => void download(sel, undefined, true) },
     { separator: true },
     { label: "Rename…", shortcut: "F2", disabled: sel.length !== 1, onClick: () => void remoteRename(sel[0]) },
     { label: "Delete…", shortcut: "Del", danger: true, disabled: !sel.length, onClick: () => void remoteDelete(sel) },
     { separator: true },
-    { label: "New folder…", disabled: !remote.path, onClick: () => void remoteMkdir() },
+    { label: "Compress…", disabled: !sel.length || !sftpId, onClick: () => void remoteCompress(sel) },
+    ...extractItems(sel),
+    { separator: true },
+    { label: "New folder…", shortcut: "F7", disabled: !remote.path, onClick: () => void remoteMkdir() },
+    { label: "New file…", shortcut: "Shift+F7", disabled: !remote.path, onClick: () => void remoteNewFile() },
     { label: sel.length ? "Copy path" : "Copy current path", onClick: () => copyPaths(sel, remote.path) },
     { label: "Refresh", shortcut: "Ctrl+R", onClick: () => void remote.refresh() },
     { separator: true },
@@ -629,24 +698,50 @@ export function SftpPane({
   async function localNewFolder() {
     if (!local.path) return;
     const name = await promptDialog({ title: "New folder", label: "Folder name", validate: validName });
-    if (!name) return;
+    if (!name) return revealIn("local", local.path);
+    const path = localJoin(local.path, name.trim());
+    let ok = true;
     try {
-      await localMkdir(localJoin(local.path, name.trim()));
+      await localMkdir(path);
     } catch (err) {
+      ok = false;
       toast.error("Could not create folder", err);
     }
-    void local.refresh();
+    await localRef.current.refresh();
+    revealIn("local", ok ? path : local.path);
+  }
+
+  async function localNewFile() {
+    if (!local.path) return;
+    const name = await promptDialog({
+      title: "New file",
+      label: "File name",
+      // "a:b" would be a hidden stream of a file "a", and "con" a device
+      validate: (v) => validName(v) ?? (localSep(local.path) === "\\" && safeLocalName(v.trim()) !== v.trim() ? "Windows does not allow this name" : null),
+    });
+    if (!name) return revealIn("local", local.path);
+    const path = localJoin(local.path, name.trim());
+    let ok = true;
+    try {
+      await localCreateFile(path);
+    } catch (err) {
+      ok = false;
+      toast.error("Could not create the file", err);
+    }
+    await localRef.current.refresh();
+    revealIn("local", ok ? path : local.path);
   }
 
   const localMenu = (sel: FileEntry[]): MenuItem[] => [
-    { label: "Edit in Notepad", shortcut: "Enter", disabled: sel.length !== 1 || sel[0].isDir, onClick: () => void editLocal(sel[0]) },
+    { label: `Edit in ${editor}`, shortcut: "Enter", disabled: sel.length !== 1 || sel[0].isDir, onClick: () => void editLocal(sel[0]) },
     { label: sel.length > 1 ? `Upload ${sel.length} items` : "Upload", shortcut: "F5", disabled: !sel.length || !sftpId, onClick: () => void upload(sel) },
     { label: "Move to server…", shortcut: "F6", disabled: !sel.length || !sftpId, onClick: () => void upload(sel, undefined, true) },
     { separator: true },
     { label: "Rename…", shortcut: "F2", disabled: sel.length !== 1, onClick: () => void localRenameEntry(sel[0]) },
     { label: "Move to Recycle Bin…", shortcut: "Del", danger: true, disabled: !sel.length, onClick: () => void localDelete(sel) },
     { separator: true },
-    { label: "New folder…", disabled: !local.path, onClick: () => void localNewFolder() },
+    { label: "New folder…", shortcut: "F7", disabled: !local.path, onClick: () => void localNewFolder() },
+    { label: "New file…", shortcut: "Shift+F7", disabled: !local.path, onClick: () => void localNewFile() },
     { label: sel.length ? "Copy path" : "Copy current path", onClick: () => copyPaths(sel, local.path) },
     {
       label: "Show in file manager",
@@ -781,6 +876,14 @@ export function SftpPane({
   useEffect(() => onPathChange("local", local.path), [local.path]); // eslint-disable-line react-hooks/exhaustive-deps
   useEffect(() => onPathChange("remote", remote.path), [remote.path]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // kept with the tab, for a reconnect and for the next start
+  useEffect(() => {
+    if (local.path) getApp().setPaneFolder(paneId, "local", local.path);
+  }, [paneId, local.path]);
+  useEffect(() => {
+    if (remote.path) getApp().setPaneFolder(paneId, "remote", remote.path);
+  }, [paneId, remote.path]);
+
   // a lost / reopened SFTP session can't be followed
   useEffect(() => {
     if (!sftpId) stopSync();
@@ -858,6 +961,16 @@ export function SftpPane({
         if (side === "local" || side === "remote") lastSide.current = side;
       }}
       onKeyDown={(e) => {
+        // Tab / Shift+Tab: to the other file list, like two browser tabs (not from the path field)
+        if (e.key === "Tab" && !e.ctrlKey && !e.altKey && !e.metaKey) {
+          const el = e.target as HTMLElement;
+          const side = el.closest<HTMLElement>("[data-side]")?.dataset.side;
+          if (!side || el.closest("input, textarea")) return;
+          e.preventDefault();
+          const other = side === "local" ? "remote" : "local";
+          rootRef.current?.querySelector<HTMLElement>(`[data-side="${other}"] .fl-body`)?.focus({ preventScroll: true });
+          return;
+        }
         if (e.ctrlKey && e.shiftKey && !e.altKey && !e.metaKey && e.code === "KeyB") {
           e.preventDefault();
           e.stopPropagation();
@@ -898,6 +1011,7 @@ export function SftpPane({
           onRename={(e) => void localRenameEntry(e)}
           reveal={reveal.local}
           onMkdir={() => void localNewFolder()}
+          onNewFile={() => void localNewFile()}
           transferLabel="Upload"
           onTransfer={(sel) => void upload(sel)}
           onMove={(sel) => void upload(sel, undefined, true)}
@@ -908,7 +1022,11 @@ export function SftpPane({
           {(openError || !live) && (
             <div className="sftp-overlay">
               {!live ? (
-                <span>Connection closed — reconnect to browse the server.</span>
+                conn ? (
+                  <ConnLost conn={conn} otherwise={conn.lazy ? "Not connected yet." : "Connection closed — reconnect to browse the server."} />
+                ) : (
+                  <span>Connection closed.</span>
+                )
               ) : (
                 <>
                   <span>SFTP unavailable: {openError}</span>
@@ -931,6 +1049,7 @@ export function SftpPane({
             onRename={(e) => void remoteRename(e)}
             reveal={reveal.remote}
             onMkdir={() => void remoteMkdir()}
+            onNewFile={() => void remoteNewFile()}
             transferLabel="Download"
             onTransfer={(sel) => void download(sel)}
             onMove={(sel) => void download(sel, undefined, true)}

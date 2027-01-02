@@ -10,21 +10,26 @@ import { Toolbar } from "./components/Toolbar";
 import { VaultGate } from "./components/VaultGate";
 import { checkEditLeftovers } from "./dialogs/EditLeftovers";
 import { showKeyHelp } from "./dialogs/KeyHelp";
+import { wireReminders } from "./notes/reminders";
 import { openKeyManager } from "./dialogs/KeyManager";
 import { openSessionEditor } from "./dialogs/SessionEditor";
 import { useApp } from "./state/app";
+import { wireAutoReconnect } from "./state/autoReconnect";
 import { wireConnectionEvents } from "./state/connect";
 import { installKeybindings } from "./state/keybindings";
 import { wireAutoLock } from "./state/lock";
+import { restoreTabs, wireTabRestore } from "./state/restore";
 import { loadStore } from "./state/sessions";
 import { useSettings } from "./state/settings";
 import { forgetLegacyStorage, hydrateVaultLists, refreshVault, useVault } from "./state/vault";
 import { wireQuitGuards } from "./state/quit";
+import { wireUpdateCheck } from "./state/updates";
 import { wireZoom } from "./state/zoom";
 import { wireTerminalRegistry } from "./terminal/registry";
 // vault-backed lists register themselves on import; make sure they exist before the vault opens
 import "./state/bookmarks";
 import "./state/history";
+import "./state/notes";
 import "./state/snippets";
 
 export default function App() {
@@ -40,9 +45,13 @@ export default function App() {
     wireTerminalRegistry();
     wireLocalShells();
     wireConnectionEvents();
+    wireAutoReconnect();
+    wireTabRestore();
     installKeybindings();
     wireZoom();
     wireQuitGuards();
+    wireReminders();
+    wireUpdateCheck();
     forgetLegacyStorage();
     void refreshVault();
   }, []);
@@ -50,7 +59,7 @@ export default function App() {
   // everything saved lives in the vault: load it once it is open
   useEffect(() => {
     if (!unlocked) return;
-    void loadStore();
+    void loadStore().then(restoreTabs);
     void hydrateVaultLists();
     void checkEditLeftovers();
   }, [unlocked]);

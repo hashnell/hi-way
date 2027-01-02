@@ -4,6 +4,7 @@ import { confirmDialog } from "../dialogs/Modal";
 import { isTauri } from "../lib/util";
 import { getApp } from "./app";
 import { getSettings } from "./settings";
+import { flushVaultLists } from "./vault";
 
 let asking = false;
 
@@ -38,6 +39,9 @@ async function mayQuit(): Promise<boolean> {
   });
 }
 
+/** Saves what is still being typed (a note), without letting that keep the window open. */
+const saveAll = () => Promise.race([flushVaultLists(), new Promise((r) => setTimeout(r, 3000))]);
+
 /** The page can show a dialog: React is mounted (it is not after a crash). */
 const uiAlive = () => !!document.querySelector(".app");
 
@@ -61,7 +65,10 @@ export function wireQuitGuards() {
         }
         asking = true;
         try {
-          if (await mayQuit()) await quit();
+          if (await mayQuit()) {
+            await saveAll();
+            await quit();
+          }
         } catch {
           await quit();
         } finally {

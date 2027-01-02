@@ -3,6 +3,7 @@ import {
   AUTH_REQUIRED,
   type ConnInfo,
   type SessionProfile,
+  UNREACHABLE,
   onConnClosed,
   onHostKeyPrompt,
   sshConnect,
@@ -13,8 +14,9 @@ import { authPrompt } from "../dialogs/AuthPrompt";
 import { showHostKeyPrompt } from "../dialogs/HostKeyDialog";
 import { errMsg } from "../lib/util";
 import { reopen, setReconnectHandler } from "../terminal/registry";
-import { type PaneKind, getActiveTab, getApp, getFocusedPane, sessionForConn } from "./app";
+import { type ConnState, type PaneKind, getActiveTab, getApp, getFocusedPane, sessionForConn } from "./app";
 import { onForwardError } from "./events";
+import { listPanes } from "./layout";
 import { toast } from "./ui";
 
 export interface ConnectTarget {
@@ -124,7 +126,7 @@ export async function connect(target: ConnectTarget): Promise<ConnInfo | null> {
           continue;
         }
         toast.dismiss(progressId);
-        toast.error(`Connection to ${label} failed`, msg);
+        toast.error(`Connection to ${label} failed`, msg.startsWith(UNREACHABLE) ? msg.slice(UNREACHABLE.length) : msg);
         return null;
       }
     }
@@ -139,13 +141,38 @@ export async function connectAndOpen(target: ConnectTarget, kind: PaneKind = "te
   return info;
 }
 
+export const targetOf = (c: ConnState): ConnectTarget => (c.sessionId ? { sessionId: c.sessionId } : { profile: c.profile });
+
+/** One attempt with what is saved: no question about a password, no messages. */
+export async function tryConnect(target: ConnectTarget): Promise<{ info?: ConnInfo; error?: string }> {
+  try {
+    const { sessionId = null, profile = null } = target;
+    return { info: await sshConnect({ sessionId, profile: sessionId ? null : profile, password: null, passphrase: null }) };
+  } catch (e) {
+    return { error: errMsg(e) };
+  }
+}
+
+/** set by state/autoReconnect.ts (avoids an import cycle) */
+let auto: { onLost: (c: ConnState) => boolean; retryNow: (connId: string) => unknown } | null = null;
+export function setAutoReconnect(a: NonNullable<typeof auto>) {
+  auto = a;
+}
+
+/** "Reconnect" in the menus and on Enter: does not end the attempts Hi-Way makes by itself. */
+export function reconnectAction(connId: string) {
+  if (auto && getApp().connections[connId]?.retry) void auto.retryNow(connId);
+  else void reconnect(connId);
+}
+
 /** Reconnects a closed connection and re-attaches all of its panes. */
 export async function reconnect(connId: string): Promise<boolean> {
   const c = getApp().connections[connId];
   if (!c) return false;
   if (c.status === "reconnecting") return false;
+  getApp().setRetry(connId, null);
   getApp().setConnStatus(connId, "reconnecting", c.reason);
-  const info = await connect(c.sessionId ? { sessionId: c.sessionId } : { profile: c.profile });
+  const info = await connect(targetOf(c));
   if (!info) {
     getApp().setConnStatus(connId, "closed", c.reason);
     return false;
@@ -160,7 +187,7 @@ function reconnectPane(paneId: string) {
   if (!pane) return;
   const conn = getApp().connections[pane.connId];
   if (conn?.status === "connected") reopen(paneId);
-  else if (conn) void reconnect(pane.connId);
+  else if (conn) reconnectAction(pane.connId);
   else toast.error("This connection no longer exists");
 }
 
@@ -233,7 +260,13 @@ export function wireConnectionEvents() {
     if (!c) return;
     const wasConnected = c.status === "connected";
     getApp().setConnStatus(connId, "closed", reason);
-    if (wasConnected && reason !== "disconnected") toast.warn(`${c.label}: ${reason || "connection closed"}`);
+    if (!wasConnected || reason === "disconnected") return;
+    const again = auto?.onLost(c);
+    const s = getApp();
+    const tab = getActiveTab();
+    // a pane in front of the user says so itself, with its buttons where the message would be
+    if (again && tab && listPanes(tab.layout).some((p) => s.panes[p]?.connId === connId)) return;
+    toast.warn(`${c.label}: ${reason || "connection closed"}`, again ? "Hi-Way is reconnecting by itself." : undefined);
   }).catch(() => {});
   onForwardError(({ connId, error }) => {
     const c = getApp().connections[connId];

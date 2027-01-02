@@ -9,7 +9,8 @@ export interface Browser {
   /** opening another folder: the list is blanked until it arrives (refreshes keep the list) */
   switching: boolean;
   error: string | null;
-  navigate: (path: string) => Promise<boolean>;
+  /** opens a folder, or `fallback` if that cannot be opened */
+  navigate: (path: string, fallback?: string) => Promise<boolean>;
   refresh: () => Promise<boolean>;
   /** folder history, like a browser's (Alt+Left / Alt+Right) */
   back: () => Promise<boolean>;
@@ -40,7 +41,7 @@ export function useBrowser(lister: ((path: string) => Promise<FileEntry[]>) | nu
   /** Opens `p`. `to` is the history index for a back / forward; without it a new folder is
    * added to the history (dropping the forward part, as in a browser). */
   const go = useCallback(
-    async (p: string, to?: number) => {
+    async (p: string, to?: number, fallback?: string): Promise<boolean> => {
       if (!lister) return false;
       const my = ++req.current;
       const h = hist.current;
@@ -70,6 +71,7 @@ export function useBrowser(lister: ((path: string) => Promise<FileEntry[]>) | nu
       } catch (e) {
         if (my !== req.current) return false;
         h.pending = null;
+        if (fallback != null && fallback !== p) return go(fallback);
         // a folder in the history that can't be opened (deleted, no access…) is dropped,
         // so the next Alt+Left / Alt+Right moves on past it
         if (to != null) {
@@ -92,7 +94,7 @@ export function useBrowser(lister: ((path: string) => Promise<FileEntry[]>) | nu
     [lister],
   );
 
-  const navigate = useCallback((p: string) => go(p), [go]);
+  const navigate = useCallback((p: string, fallback?: string) => go(p, undefined, fallback), [go]);
   const refresh = useCallback(() => go(pathRef.current), [go]);
 
   const step = useCallback(

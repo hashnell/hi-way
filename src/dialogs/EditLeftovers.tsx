@@ -1,4 +1,4 @@
-// Copies of remote files opened in Notepad whose last changes may not have reached the server.
+// Copies of remote files opened in an editor whose last changes may not have reached the server.
 // Hi-Way deletes every other copy by itself; about these the user decides.
 import { useState } from "react";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";

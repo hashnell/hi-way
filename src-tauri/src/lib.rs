@@ -1,13 +1,17 @@
+mod editor;
 mod edits;
 mod export;
 mod forward;
 mod keys;
 mod known_hosts;
 mod local;
+mod notes;
 mod sftp;
 mod ssh;
 mod state;
 mod store;
+mod tabs;
+mod update;
 mod vault;
 
 /// Hi-Way is an app, not a browser: WebView2's browser shortcuts are switched off — F12 /
@@ -40,9 +44,16 @@ fn disable_browser_shortcuts<R: tauri::Runtime>(w: &tauri::WebviewWindow<R>) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    use tauri_plugin_window_state::StateFlags;
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(
+            // where the window was, how big, and whether it was maximized (saved when Hi-Way exits)
+            tauri_plugin_window_state::Builder::new()
+                .with_state_flags(StateFlags::POSITION | StateFlags::SIZE | StateFlags::MAXIMIZED)
+                .build(),
+        )
         .manage(state::AppState::default())
         .manage(sftp::SftpState::default())
         .manage(forward::ForwardState::default())
@@ -50,6 +61,9 @@ pub fn run() {
             use tauri::Manager;
             if let Some(w) = app.get_webview_window("main") {
                 disable_browser_shortcuts(&w);
+                // made hidden (tauri.conf.json), so that it does not jump to its place on screen
+                let _ = w.show();
+                let _ = w.set_focus();
             }
             // plain copies of server files that a crash (or a shutdown) left in the temp folder
             std::thread::spawn(edits::sweep);
@@ -66,6 +80,16 @@ pub fn run() {
             vault::vault_reset,
             vault::vault_get_items,
             vault::vault_set_items,
+            // notes: locked ones, images, reminders
+            notes::note_unlock,
+            notes::note_lock,
+            notes::note_image_add,
+            notes::note_image_get,
+            notes::note_reminder_notify,
+            // the tabs to bring back at the next start
+            tabs::tabs_load,
+            tabs::tabs_save,
+            update::update_check,
             // backup files
             export::export_basic,
             export::export_advanced,
@@ -82,7 +106,10 @@ pub fn run() {
             ssh::ssh_connect,
             ssh::ssh_disconnect,
             ssh::conn_list,
+            ssh::conn_check,
             ssh::ssh_hostkey_respond,
+            known_hosts::known_hosts_list,
+            known_hosts::known_hosts_remove,
             ssh::term_open,
             ssh::term_write,
             ssh::term_resize,
@@ -96,6 +123,7 @@ pub fn run() {
             sftp::sftp_home,
             sftp::sftp_list,
             sftp::sftp_mkdir,
+            sftp::sftp_create_file,
             sftp::sftp_remove,
             sftp::sftp_rename,
             sftp::sftp_chmod,
@@ -105,6 +133,8 @@ pub fn run() {
             sftp::sftp_set_props,
             sftp::sftp_dir_size,
             sftp::sftp_checksum,
+            sftp::archive::sftp_compress,
+            sftp::archive::sftp_extract,
             sftp::sftp_download,
             sftp::sftp_upload,
             sftp::transfer_cancel,
@@ -112,6 +142,7 @@ pub fn run() {
             sftp::local_drives,
             sftp::local_list,
             sftp::local_mkdir,
+            sftp::local_create_file,
             sftp::local_rename,
             sftp::local_remove,
             sftp::local_delete_permanent,
@@ -121,7 +152,8 @@ pub fn run() {
             edits::edit_temp_leftovers,
             edits::edit_temp_discard,
             sftp::local_mtime,
-            sftp::open_in_editor,
+            editor::editors_list,
+            editor::open_in_editor,
             // keys
             keys::key_generate,
             keys::key_inspect,

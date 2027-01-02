@@ -16,12 +16,18 @@ Grab the latest `Hi-Way_*_x64-setup.exe` from the [Releases page](../../releases
 
 - **Tabbed SSH terminals** with **tmux-style split panes** (prefix `Ctrl+B`): `%` / `"` split, arrows move focus, `z` zoom, `x` close, `c` new tab, `n`/`p` switch tabs, `s` broadcast input to every pane in a tab, `f` open SFTP
 - **Session manager**: folders, search, colour tags, jump hosts (ProxyJump), startup command, per-session terminal theme/font
+- **Production servers**: mark a session as production and its panes get a red frame and badge, and Hi-Way asks before every paste, snippet and broadcast that would reach it
+- **Reconnects by itself** after a network drop or the PC's sleep (with a saved password, a key or the SSH agent), and SFTP returns to the same folders
+- **Picks up where you left off**: the last tabs, splits and SFTP folders come back at the next start, each connecting when you open it, in a window of the same size and place
+- **Coloured words**: `error`, `failed`, `warning`, `ok` and so on stand out in terminal output; the words are yours to change
 - **Authentication**: password, keyboard-interactive, private keys (**Ed25519**, ECDSA, RSA; OpenSSH, PEM and PuTTY `.ppk`, passphrase-protected), SSH agent (Windows OpenSSH agent / Pageant)
-- **Encrypted vault**: sessions, saved passwords, SFTP bookmarks, snippets and quick-connect history live in one encrypted file, unlocked by your Windows account (DPAPI) and optionally a **master password** (Argon2id); saved passwords are never sent to the UI. With a master password Hi-Way can be **locked** (Ctrl+Shift+L, or by itself after a number of minutes set in Settings) while connections and transfers keep running
+- **Notes** in the sidebar: text with headings and bold / italic / underline, checkboxes, colours, labels, pins, reminders, drawings, version history — and screenshots pasted straight in with Ctrl+V, which can be drawn on. A note can be **locked** with the master password, with its content hidden if you like
+- **Encrypted vault**: sessions, saved passwords, SFTP bookmarks, snippets, notes and quick-connect history live in one encrypted file, unlocked by your Windows account (DPAPI) and optionally a **master password** (Argon2id); saved passwords are never sent to the UI. With a master password Hi-Way can be **locked** (Ctrl+Shift+L, or by itself after a number of minutes set in Settings) while connections and transfers keep running
 - **Host-key verification** against `~/.ssh/known_hosts` (shared with OpenSSH), with SHA256 fingerprints and loud warnings on changed keys
-- **SFTP**: dual-pane local/remote browser, drag-and-drop (also from Explorer), recursive upload/download with progress, cancel, rename, delete, chmod, new folder; local deletes go to the Recycle Bin
+- **SFTP**: dual-pane local/remote browser, drag-and-drop (also from Explorer), recursive upload/download with progress, cancel, rename, delete, chmod, new folder, new file; local deletes go to the Recycle Bin. **Compress** to `.tar.gz` / `.zip` and **extract** archives on the server itself, and edit files in Notepad, VS Code, Notepad++ or any other editor
 - **Port forwarding**: local (`-L`), remote (`-R`), dynamic SOCKS4/5 (`-D`), auto-start per session
-- **Key manager**: generate Ed25519 (default) / ECDSA / RSA-4096 keys, copy public key, install into a server's `authorized_keys`
+- **Key manager**: generate Ed25519 (default) / ECDSA / RSA-4096 keys, copy public key, install into a server's `authorized_keys`; see and remove the host keys in `known_hosts`
+- **Update check**: says when a new release is on GitHub, once a day at most (can be switched off; nothing is downloaded by itself)
 
 ## Development
 
@@ -62,12 +68,17 @@ It provides a small test shell (`help`), SFTP over a sandbox folder, and direct/
 src/                 React UI (api.ts = the frontend↔backend contract)
 src-tauri/src/
   ssh.rs             connections, auth, host keys, jump hosts, PTY terminals
-  known_hosts.rs     ~/.ssh/known_hosts: looking host keys up, recording accepted ones
-  edits.rs           temp copies of remote files opened in Notepad, and their clean-up
+  known_hosts.rs     ~/.ssh/known_hosts: looking host keys up, recording accepted ones, listing and removing
+  edits.rs           temp copies of remote files opened in an editor, and their clean-up
+  editor.rs          the editors found on this PC, and opening a file in one
   vault.rs           encrypted vault (%APPDATA%\Hi-Way\vault.dat): DPAPI + optional master password
   store.rs           saved sessions + folders (kept in the vault)
+  notes.rs           locked notes, images in notes (%APPDATA%\Hi-Way\notes, encrypted; keys in the vault), reminder notification
   keys.rs            key generation / inspection / install
   sftp.rs            SFTP + local filesystem
+  sftp/archive.rs    compress / extract on the server
+  tabs.rs            the open tabs, for the next start (%APPDATA%\Hi-Way\tabs.dat, encrypted)
+  update.rs          asks GitHub for the latest release
   forward.rs         -L / -R / -D forwarding
   state.rs           shared state
 src-tauri/examples/dev_server.rs   local SSH server for testing

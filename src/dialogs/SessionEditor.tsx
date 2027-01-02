@@ -301,6 +301,10 @@ function SessionEditorBody({ initial, isNew, close }: { initial: SessionProfile;
                 ))}
               </div>
             </div>
+            <label className="check field--wide">
+              <input type="checkbox" checked={!!s.production} onChange={(e) => up({ production: e.target.checked })} />
+              Production server: red frame, and ask before every paste, snippet and broadcast
+            </label>
           </>
         )}
 

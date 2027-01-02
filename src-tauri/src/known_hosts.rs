@@ -11,8 +11,10 @@ use std::path::{Path, PathBuf};
 
 use base64::Engine;
 use hmac::{Hmac, KeyInit, Mac};
-use russh::keys::{self, Algorithm, PublicKey};
+use russh::keys::{self, Algorithm, HashAlg, PublicKey};
+use serde::Serialize;
 use sha1::Sha1;
+use sha2::{Digest, Sha256};
 
 /// What known_hosts says about a presented host key.
 #[derive(Debug, PartialEq)]
@@ -111,14 +113,109 @@ pub fn remember(host: &str, port: u16, key: &PublicKey, path: &Path) -> anyhow::
         return Ok(());
     }
     out.extend_from_slice(entry.as_bytes());
+    replace_file(path, &out)?;
+    Ok(())
+}
+
+fn replace_file(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     let tmp = path.with_extension("hiway-tmp");
     {
         let mut f = std::fs::File::create(&tmp)?;
-        f.write_all(&out)?;
+        f.write_all(contents)?;
         f.sync_all()?; // on disk before the rename, or a power cut can leave known_hosts empty
     }
-    std::fs::rename(&tmp, path)?;
-    Ok(())
+    std::fs::rename(&tmp, path)
+}
+
+// ───────────────────────── looking through the file (Tools → Known hosts) ─────────────────────────
+
+/// One line of the file, for the UI.
+#[derive(Serialize, Debug, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct HostEntry {
+    /// stands for the line's exact text: what is removed is what was shown
+    id: String,
+    /// the names as written; empty when they are hashed
+    hosts: Vec<String>,
+    hashed: bool,
+    /// "@revoked" | "@cert-authority"
+    marker: Option<String>,
+    /// None: not a key this version can read
+    key_type: Option<String>,
+    fingerprint: Option<String>,
+    /// names of the saved sessions whose server this is: the only way to tell who a hashed name is
+    sessions: Vec<String>,
+}
+
+fn line_id(raw: &[u8]) -> String {
+    hex::encode(Sha256::digest(raw.trim_ascii_end()))
+}
+
+/// Every entry of the file, in its order; exact repeats once. `servers`: session name, host, port.
+fn list(path: &Path, servers: &[(String, String, u16)]) -> std::io::Result<Vec<HostEntry>> {
+    let servers: Vec<(&str, HostName)> = servers.iter().map(|(n, h, p)| (n.as_str(), HostName::new(h, *p))).collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut found = Vec::new();
+    for raw in read(path)?.split(|b| *b == b'\n') {
+        let text = String::from_utf8_lossy(raw);
+        let Some(e) = Entry::parse(&text) else { continue };
+        let id = line_id(raw);
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        let hashed = e.hosts.starts_with("|1|");
+        found.push(HostEntry {
+            id,
+            hosts: if hashed { vec![] } else { e.hosts.split(',').map(String::from).collect() },
+            hashed,
+            marker: e.marker.map(String::from),
+            key_type: e.key.as_ref().map(|k| k.algorithm().as_str().to_string()),
+            fingerprint: e.key.as_ref().map(|k| k.fingerprint(HashAlg::Sha256).to_string()),
+            sessions: servers.iter().filter(|(_, h)| h.is_in(e.hosts)).map(|(n, _)| n.to_string()).collect(),
+        });
+    }
+    Ok(found)
+}
+
+/// Removes the lines with these ids and leaves every other byte of the file as it is. Returns the
+/// fingerprints of the keys that went.
+fn remove(path: &Path, ids: &[String]) -> std::io::Result<Vec<String>> {
+    let before = read(path)?;
+    let (mut out, mut gone) = (Vec::with_capacity(before.len()), Vec::new());
+    for raw in before.split_inclusive(|b| *b == b'\n') {
+        let text = String::from_utf8_lossy(raw);
+        match Entry::parse(&text).filter(|_| ids.contains(&line_id(raw))) {
+            Some(e) => gone.push(e.key.map(|k| k.fingerprint(HashAlg::Sha256).to_string()).unwrap_or_default()),
+            None => out.extend_from_slice(raw),
+        }
+    }
+    if !gone.is_empty() {
+        replace_file(path, &out)?;
+    }
+    Ok(gone)
+}
+
+fn file() -> Result<PathBuf, String> {
+    default_path().ok_or_else(|| "cannot locate the home directory".into())
+}
+
+#[tauri::command]
+pub async fn known_hosts_list() -> Result<Vec<HostEntry>, String> {
+    let servers = crate::vault::read(|d| {
+        d.sessions.iter().map(|s| s.profile()).map(|p| (p.name.clone(), p.host.trim().to_string(), p.port)).collect::<Vec<_>>()
+    })?;
+    let path = file()?;
+    list(&path, &servers).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Removes entries by their `id`. Returns how many lines went.
+#[tauri::command]
+pub async fn known_hosts_remove(state: tauri::State<'_, crate::state::AppState>, ids: Vec<String>) -> Result<usize, String> {
+    let path = file()?;
+    let gone = remove(&path, &ids).map_err(|e| format!("{}: {e}", path.display()))?;
+    // a key accepted in this run would otherwise go on being accepted without a question
+    state.accepted_host_keys.lock().unwrap().retain(|(_, _, fingerprint)| !gone.contains(fingerprint));
+    Ok(gone.len())
 }
 
 /// The file's contents; one that does not exist is empty.
@@ -441,6 +538,46 @@ mod tests {
         assert_eq!(after, want, "bytes that are not UTF-8 stay as they were");
         assert_eq!(f.check("a.example", 22, &old), KnownHost::Trusted);
         assert_eq!(f.check("target.example", 22, &new), KnownHost::Trusted);
+    }
+
+    #[test]
+    fn entries_are_listed_and_exactly_those_removed() {
+        let (a, b, c) = (key("ed25519"), key("ecdsa-p256"), key("ed25519"));
+        let salted = {
+            let m = Hmac::<Sha1>::new_from_slice(b"0123456789abcdefghij").unwrap().chain_update("secret.example");
+            let e = base64::engine::general_purpose::STANDARD;
+            format!("|1|{}|{}", e.encode(b"0123456789abcdefghij"), e.encode(m.finalize().into_bytes()))
+        };
+        let parts: Vec<Vec<u8>> = vec![
+            b"# caf\xe9\n\n".to_vec(),
+            line("web.example,10.0.0.5", &a).into(),
+            line(&salted, &b).into(),
+            line("web.example,10.0.0.5", &a).trim_end().replace('\n', "").into_bytes(), // again, CRLF
+            b"\r\n".to_vec(),
+            format!("@revoked * {}\n", c.to_openssh().unwrap()).into(),
+            b"odd.example ssh-ed25519 garbage\n".to_vec(),
+            line("[last.example]:2222", &c).trim_end().into(), // no final line break
+        ];
+        let f = Temp::new(parts.concat());
+        let servers = [("Web", "WEB.example", 22), ("Hidden", "secret.example", 22), ("Else", "web.example", 2222)];
+        let servers = servers.map(|(n, h, p)| (n.to_string(), h.to_string(), p));
+        let all = list(&f.0, &servers).unwrap();
+        let hosts: Vec<Vec<&str>> = all.iter().map(|e| e.hosts.iter().map(String::as_str).collect()).collect();
+        assert_eq!(hosts, [vec!["web.example", "10.0.0.5"], vec![], vec!["*"], vec!["odd.example"], vec!["[last.example]:2222"]]);
+        assert!(all[1].hashed && !all[0].hashed);
+        assert_eq!(all[0].sessions, ["Web"]);
+        assert_eq!(all[1].sessions, ["Hidden"], "a hashed name cannot be told from its session");
+        assert_eq!(all[2].marker.as_deref(), Some("@revoked"));
+        assert_eq!((all[3].key_type.as_deref(), all[3].fingerprint.as_deref()), (None, None));
+        assert_eq!(all[0].fingerprint, Some(a.fingerprint(HashAlg::Sha256).to_string()));
+
+        assert!(remove(&f.0, &["nothing".into()]).unwrap().is_empty());
+        assert_eq!(std::fs::read(&f.0).unwrap(), parts.concat(), "nothing to remove, yet the file changed");
+        let gone = remove(&f.0, &[all[0].id.clone(), all[4].id.clone()]).unwrap();
+        assert_eq!(gone.len(), 3, "the repeated line goes too");
+        let left = [&parts[0][..], &parts[2], &parts[5], &parts[6]].concat();
+        assert_eq!(std::fs::read(&f.0).unwrap(), left);
+        assert_eq!(f.check("web.example", 22, &a), KnownHost::Unknown);
     }
 
     #[test]

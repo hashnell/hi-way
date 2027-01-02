@@ -4,7 +4,7 @@ import { type FormEvent, useState } from "react";
 import { exportAdvanced, exportBasic } from "../api";
 import { MIN_PASSWORD, newPasswordError } from "../components/VaultGate";
 import { cls, errMsg } from "../lib/util";
-import { settingsData } from "../state/settings";
+import { exportableSettings } from "../state/settings";
 import { openModal, toast } from "../state/ui";
 import { useVault } from "../state/vault";
 import { Modal } from "./Modal";
@@ -36,8 +36,8 @@ function ExportDialog({ close }: { close: () => void }) {
       const exportedAt = new Date().toISOString();
       const written =
         kind === "basic"
-          ? await exportBasic(settingsData(), exportedAt)
-          : await exportAdvanced(settingsData(), exportedAt, pw, needsCurrent ? current : null);
+          ? await exportBasic(exportableSettings(), exportedAt)
+          : await exportAdvanced(exportableSettings(), exportedAt, pw, needsCurrent ? current : null);
       if (written === null) return setBusy(false); // save dialog cancelled
       toast.success(kind === "basic" ? "Settings exported" : "All data exported", written);
       close();
@@ -86,7 +86,7 @@ function ExportDialog({ close }: { close: () => void }) {
           {choice(
             "advanced",
             "Advanced — all data",
-            "Settings plus the vault: saved sessions with their passwords, folders, SFTP bookmarks, snippets and quick-connect history.",
+            "Settings plus the vault: saved sessions with their passwords, folders, SFTP bookmarks, snippets, notes with their pictures, and quick-connect history.",
           )}
         </div>
         {kind === "advanced" && (

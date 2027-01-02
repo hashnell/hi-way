@@ -2,6 +2,7 @@ import React from "react";
 import ReactDOM from "react-dom/client";
 import "@xterm/xterm/css/xterm.css";
 import "./styles/app.css";
+import "./styles/notes.css";
 
 async function boot() {
   // Dev-only: in a plain browser (`pnpm dev` without Tauri) route backend calls to an in-memory fake.

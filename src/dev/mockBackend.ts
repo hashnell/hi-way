@@ -5,10 +5,12 @@
 //   *auth*     → password prompt (any password except "wrong")
 //   *new*      → unknown host-key prompt       *changed* → CHANGED host-key warning
 //   *fail*     → connection error
-// In the fake shell try: help, ls, colors, utf8, url, seq 200, exit, drop
+// In the fake shell try: help, ls, colors, utf8, url, log, seq 200, exit, drop
+// Open the page with ?update to be told about a new version. In the console:
+//   __mock.down = true → no server can be reached (and `drop` or a sleep loses a connection)
 import { emit } from "@tauri-apps/api/event";
 import { mockIPC } from "@tauri-apps/api/mocks";
-import type { ActiveForward, FileEntry, Folder, KeyInfo, SessionProfile, TransferProgress } from "../api";
+import type { ActiveForward, FileEntry, Folder, KeyInfo, KnownHostEntry, SessionProfile, TransferProgress } from "../api";
 
 type Args = Record<string, unknown>;
 interface Chan<T> {
@@ -24,8 +26,10 @@ const folders: Folder[] = [
   { id: "f-web", name: "Web tier", parentId: "f-prod" },
   { id: "f-lab", name: "Home lab", parentId: null },
 ];
+/** to be changed from the console or a test */
+const mock = { down: false, connects: 0, edited: [] as unknown[], latest: new URLSearchParams(location.search).has("update") ? "9.9.9" : "0.2.0" };
 const base = (p: Partial<SessionProfile>): SessionProfile => ({
-  id: crypto.randomUUID(),
+  id: p.name ? `mock-${p.name}` : crypto.randomUUID(), // the same after a reload: saved tabs refer to it
   name: "",
   folderId: null,
   host: "",
@@ -45,6 +49,25 @@ const sessions: SessionProfile[] = [
   base({ name: "nas (key changed!)", host: "nas.changed.lan", folderId: "f-lab", username: "admin", auth: "agent" }),
   base({ name: "broken box", host: "fail.example", username: "root" }),
 ];
+
+const knownHosts: KnownHostEntry[] = (
+  [
+    [["10.0.1.11"], "ssh-ed25519", ["web-01"]],
+    [["10.0.1.12", "web-02.example"], "ssh-ed25519", ["web-02"]],
+    [[], "ecdsa-sha2-nistp256", ["db-primary"]],
+    [[], "ssh-rsa", []],
+    [["[git.example.com]:2222"], "ssh-ed25519", []],
+  ] as [string[], string, string[]][]
+).map(([hosts, keyType, names], i) => ({
+  id: `kh-${i}`,
+  hosts,
+  hashed: !hosts.length,
+  marker: null,
+  keyType,
+  fingerprint: `SHA256:${btoa(`mock fingerprint number ${i} of 5`).slice(0, 43)}`,
+  sessions: names,
+}));
+knownHosts.push({ id: "kh-r", hosts: ["*"], hashed: false, marker: "@revoked", keyType: null, fingerprint: null, sessions: [] });
 
 // ── connections / terminals ──
 const conns = new Map<string, { label: string; sessionId: string | null; profile: SessionProfile; terms: Set<string> }>();
@@ -73,7 +96,7 @@ function runCommand(termId: string, sh: Shell, cmd: string) {
     case "":
       break;
     case "help":
-      w("fake shell commands: help ls pwd whoami date echo clear colors utf8 url seq N size exit drop\r\n");
+      w("fake shell commands: help ls pwd whoami date echo clear colors utf8 url log seq N size exit drop\r\n");
       break;
     case "ls":
       w("\x1b[1;34mprojects\x1b[0m  \x1b[1;34mlogs\x1b[0m  \x1b[1;32mdeploy.sh\x1b[0m  notes.md  backup.tar.gz\r\n");
@@ -108,6 +131,14 @@ function runCommand(termId: string, sh: Shell, cmd: string) {
     case "url":
       w("Docs: https://tauri.app and https://xtermjs.org\r\n");
       break;
+    case "log":
+      w("12:00:01 INFO  service started, 0 errors\r\n12:00:02 WARNING disk almost full\r\n12:00:03 Error: connection refused\r\n");
+      w("12:00:04 build passed, failed=0\r\n\x1b[36mcyan error\x1b[0m and \x1b[44mwarning on blue\x1b[0m\r\n日本語 error 日本\r\n");
+      break;
+    case "alt": // another screen for two seconds, like vim or less
+      w("\x1b[?1049h\x1b[2J\x1b[Hplain words all over the place here\r\nplain words all over the place here\r\n");
+      setTimeout(() => w("\x1b[?1049l" + prompt(sh)), 2000);
+      return;
     case "seq": {
       const n = Math.min(5000, Number(rest[0]) || 50);
       let s = "";
@@ -268,6 +299,8 @@ function findEntry(fs: FsTree, path: string, sep: string) {
   return fs.get(norm(parentOf(path, sep), sep))?.find((x) => x.path === path);
 }
 
+const posix = (dir: string, name: string) => (dir === "/" ? "" : dir) + "/" + name;
+
 // ── transfers ──
 const transfers = new Map<string, { cancel: () => void }>();
 function simulateTransfer(id: string, size: number, name: string, ch: Chan<TransferProgress>, onDone: () => void) {
@@ -320,6 +353,26 @@ const vault: { exists: boolean; open: boolean; password: string | null; items: R
   password: null,
   items: {},
 };
+const noteImages = new Map<string, Uint8Array>();
+// locked notes, as in notes.rs
+type MockNote = Record<string, unknown> & { id: string; lock?: string | null; withheld?: true };
+const openedNotes = new Set<string>();
+const noteLocked = (n: MockNote) => !!n.lock && !openedNotes.has(n.id);
+const pick = (n: MockNote, keys: string[]) => Object.fromEntries(keys.filter((k) => k in n).map((k) => [k, n[k]]));
+const notesForUi = (list: MockNote[]) =>
+  list.map((n) =>
+    n.lock === "hidden" && noteLocked(n)
+      ? { ...pick(n, ["id", "title", "lock", "color", "labels", "pinned", "reminder", "created", "updated"]), withheld: true }
+      : n,
+  );
+function keepLocked(stored: MockNote[], list: MockNote[]): MockNote[] {
+  const out = list.map((n) => {
+    const old = stored.find((x) => x.id === n.id);
+    return old && (noteLocked(old) || n.withheld) ? { ...old, ...pick(n, ["color", "labels", "pinned", "reminder"]) } : n;
+  });
+  stored.forEach((n, i) => noteLocked(n) && !out.some((x) => x.id === n.id) && out.splice(i, 0, n));
+  return out.filter((n) => !n.withheld);
+}
 const mockImport: { token: string | null; unlocked: boolean } = { token: null, unlocked: false };
 const vaultStat = () => ({
   state: !vault.exists ? "new" : vault.open ? "unlocked" : "locked",
@@ -333,6 +386,7 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
   switch (cmd) {
     // vault
     case "vault_status":
+      openedNotes.clear();
       await sleep(100);
       if (vault.exists && !vault.password) vault.open = true;
       return vaultStat();
@@ -354,6 +408,7 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
       await sleep(300);
       if (vault.password && a.current !== vault.password) throw "The current master password is wrong";
       vault.password = (a.new as string | null) ?? null;
+      if (!vault.password) for (const n of (vault.items.notes ?? []) as MockNote[]) delete n.lock;
       return vaultStat();
     case "vault_older_copies":
       return ["vault-before-import-1766400000.dat"];
@@ -362,10 +417,45 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
       return vaultStat();
     case "vault_get_items":
       needOpen();
+      if (a.kind === "notes") return structuredClone(notesForUi((vault.items.notes ?? []) as MockNote[]));
       return structuredClone(vault.items[a.kind as string] ?? []);
     case "vault_set_items":
       needOpen();
-      vault.items[a.kind as string] = structuredClone(a.items as unknown[]);
+      vault.items[a.kind as string] = structuredClone(
+        a.kind === "notes" ? keepLocked((vault.items.notes ?? []) as MockNote[], a.items as MockNote[]) : (a.items as unknown[]),
+      );
+      return null;
+
+    // notes
+    case "note_unlock": {
+      needOpen();
+      await sleep(400);
+      if (vault.password && a.password !== vault.password) throw "Wrong master password";
+      const note = ((vault.items.notes ?? []) as MockNote[]).find((n) => n.id === a.id);
+      if (!note) throw "This note is no longer there";
+      openedNotes.add(note.id);
+      return structuredClone(note);
+    }
+    case "note_lock":
+      openedNotes.delete(a.id as string);
+      return null;
+    // the payload is the picture itself
+    case "note_image_add": {
+      needOpen();
+      await sleep(150);
+      const id = crypto.randomUUID();
+      noteImages.set(id, (a as unknown as Uint8Array).slice());
+      return id;
+    }
+    case "note_image_get": {
+      needOpen();
+      await sleep(40);
+      const bytes = noteImages.get(a.id as string);
+      if (!bytes) throw "This image is no longer there";
+      return bytes.slice().buffer;
+    }
+    case "note_reminder_notify":
+      console.info("[mock] Windows notification: a note reminder is due");
       return null;
 
     // backup files (the real backend shows the save / open dialogs itself)
@@ -389,7 +479,7 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
         exportedAt: new Date().toISOString(),
         appVersion: "0.1.0",
         settings: { theme: "hiway-light", fontSize: 15, confirmMultilinePaste: false },
-        contains: { sessions: 2, savedPasswords: 1, folders: 1, bookmarks: 0, snippets: 3, quickHistory: 2 },
+        contains: { sessions: 2, savedPasswords: 1, folders: 1, bookmarks: 0, snippets: 3, notes: 1, quickHistory: 2 },
         hasVault: true,
       };
     case "import_unlock": {
@@ -398,7 +488,7 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
       if (a.token !== mockImport.token) throw "This import is no longer open; choose the file again";
       if (a.password !== "password123") throw "Wrong export password (or the file is damaged) — the demo file opens with password123";
       mockImport.unlocked = true;
-      const counts = (sessions: number, folders: number, snippets: number) => ({ sessions, folders, bookmarks: 0, snippets, quickHistory: 0 });
+      const counts = (sessions: number, folders: number, snippets: number) => ({ sessions, folders, bookmarks: 0, snippets, notes: 1, quickHistory: 0 });
       return {
         mergeAdds: counts(1, 1, 3),
         mergeKeeps: 1,
@@ -423,7 +513,7 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
       if (!mockImport.unlocked) throw "Enter the export password first";
       mockImport.token = null;
       sessions.push(base({ name: "imported-box", host: "203.0.113.7", username: "admin" }));
-      return { replaced: !!a.replace, sessions: 1, folders: 1, bookmarks: 0, snippets: 3, quickHistory: 0, backup: a.replace ? "C:\\Users\\demo\\AppData\\Roaming\\Hi-Way\\vault-before-import-0.dat" : null };
+      return { replaced: !!a.replace, sessions: 1, folders: 1, bookmarks: 0, snippets: 3, notes: 1, quickHistory: 0, backup: a.replace ? "C:\\Users\\demo\\AppData\\Roaming\\Hi-Way\\vault-before-import-0.dat" : null };
     case "import_cancel":
       if (a.token === mockImport.token) mockImport.token = null;
       return null;
@@ -459,7 +549,9 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
       const prof = req.sessionId ? sessions.find((s) => s.id === req.sessionId) : req.profile;
       if (!prof) throw "Unknown session";
       await sleep(400);
-      if (prof.host.includes("fail")) throw `Connection refused: ${prof.host}:${prof.port} (os error 10061)`;
+      mock.connects++;
+      if (mock.down) throw `UNREACHABLE:connection to ${prof.host}:${prof.port} timed out`;
+      if (prof.host.includes("fail")) throw `UNREACHABLE:Connection refused: ${prof.host}:${prof.port} (os error 10061)`;
       if (prof.host.includes("new") || prof.host.includes("changed")) {
         const requestId = crypto.randomUUID();
         const ok = await new Promise<boolean>((resolve) => {
@@ -491,6 +583,35 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
       await sleep(100);
       dropConn(a.connId as string, "disconnected");
       return null;
+    case "conn_check":
+      if (!conns.has(a.connId as string)) throw "Connection not found";
+      await sleep(200);
+      if (mock.down) dropConn(a.connId as string, "connection lost: no answer from the server");
+      return null;
+    case "known_hosts_list":
+      await sleep(80);
+      return structuredClone(knownHosts);
+    case "known_hosts_remove": {
+      const before = knownHosts.length;
+      for (const id of a.ids as string[]) {
+        const i = knownHosts.findIndex((h) => h.id === id);
+        if (i >= 0) knownHosts.splice(i, 1);
+      }
+      return before - knownHosts.length;
+    }
+    // the tabs survive a reload, like the real ones a restart
+    case "tabs_load":
+      needOpen();
+      return localStorage.getItem("mock.tabs");
+    case "tabs_save":
+      needOpen();
+      if (a.tabs == null) localStorage.removeItem("mock.tabs");
+      else localStorage.setItem("mock.tabs", a.tabs as string);
+      return null;
+    case "update_check":
+      await sleep(400);
+      if (mock.down) throw "GitHub could not be reached (Windows error 12007)";
+      return { current: "0.2.0", latest: mock.latest, newer: mock.latest !== "0.2.0" };
     case "conn_list":
       return [...conns.entries()].map(([connId, c]) => ({ connId, label: c.label, sessionId: c.sessionId }));
     case "ssh_hostkey_respond":
@@ -543,8 +664,13 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
         : [];
     case "edit_temp_synced":
     case "edit_temp_discard":
-    case "open_in_editor":
       return null;
+    case "open_in_editor":
+      mock.edited.push(a);
+      console.info(`[mock] ${(a.editor as string | null) ?? "Notepad"} opens ${a.path as string}`);
+      return null;
+    case "editors_list":
+      return ["C:\\Users\\demo\\AppData\\Local\\Programs\\Microsoft VS Code\\Code.exe", "C:\\Program Files\\Notepad++\\notepad++.exe"];
     case "local_mtime": {
       const t = findEntry(localFs, a.path as string, "\\")?.mtime;
       return t == null ? null : t * 1000;
@@ -629,6 +755,30 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
     case "sftp_mkdir":
       addEntry(remoteFs, a.path as string, "/", true, 0);
       return null;
+    case "sftp_create_file":
+      if (findEntry(remoteFs, a.path as string, "/")) throw `${(a.path as string).split("/").pop()} already exists`;
+      addEntry(remoteFs, a.path as string, "/", false, 0);
+      return null;
+    case "sftp_compress": {
+      const path = norm(a.dir as string, "/").replace(/\/$/, "") + "/" + (a.name as string);
+      await simulateTransfer(a.opId as string, 0, a.name as string, { onmessage: () => {} }, () => addEntry(remoteFs, path, "/", false, 12345));
+      return { path, changed: (a.names as string[]).includes("logs") };
+    }
+    case "sftp_extract": {
+      const path = a.path as string;
+      const dir = parentOf(path, "/");
+      if (path.includes("bad")) throw "gzip: stdin: not in gzip format\ntar: Error is not recoverable: exiting now";
+      await simulateTransfer(a.opId as string, 0, path, { onmessage: () => {} }, () => {});
+      // every archive holds these two
+      const inside = ["notes.md", "restored.txt"];
+      const clashes = a.here ? inside.filter((n) => findEntry(remoteFs, posix(dir, n), "/")).length : 0;
+      const own = !a.here || clashes > 0;
+      let to = posix(dir, path.slice(dir.length + 1).replace(/(\.tar)?\.\w+$/, ""));
+      for (let i = 2; own && findEntry(remoteFs, to, "/"); i++) to = `${to.replace(/ \(\d+\)$/, "")} (${i})`;
+      if (own) addEntry(remoteFs, to, "/", true, 0);
+      for (const n of inside) addEntry(remoteFs, posix(own ? to : dir, n), "/", false, 77);
+      return { path: own ? to : dir, clashes };
+    }
     case "sftp_remove":
       removeEntry(remoteFs, a.path as string, "/");
       return null;
@@ -738,6 +888,10 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
     case "local_list":
       await sleep(40);
       return list(localFs, a.path as string, "\\");
+    case "local_create_file":
+      if (findEntry(localFs, a.path as string, "\\")) throw `${a.path as string} already exists`;
+      addEntry(localFs, a.path as string, "\\", false, 0);
+      return null;
     case "local_mkdir": {
       const p = a.path as string;
       if (findEntry(localFs, p, "\\")) throw `Already exists: ${p}`;
@@ -815,7 +969,7 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
 
     // plugins
     case "plugin:dialog|open":
-      return "C:\\Users\\demo\\.ssh\\id_ed25519";
+      return ((a.options as { title?: string } | undefined)?.title ?? "").includes("editor") ? "D:\\Tools\\micro.exe" : "C:\\Users\\demo\\.ssh\\id_ed25519";
     case "plugin:opener|open_url":
       window.open(String((a as { url?: string }).url), "_blank");
       return null;
@@ -827,7 +981,7 @@ async function handle(cmd: string, a: Args): Promise<unknown> {
 }
 
 export function installMockBackend() {
-  (window as unknown as { __HIWAY_MOCK__: boolean }).__HIWAY_MOCK__ = true;
+  Object.assign(window, { __HIWAY_MOCK__: true, __mock: mock });
   mockIPC((cmd, payload) => handle(cmd, (payload ?? {}) as Args), { shouldMockEvents: true });
   console.info("%c[Hi-Way] mock backend active (browser dev mode)", "color:#f5b82e");
 }
